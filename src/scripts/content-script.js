@@ -2,6 +2,8 @@ let site; // the site that the content-script was loaded on (lichess, chess.com,
 let config; // configuration pulled from popup
 let startPosCache; // cache of non-standard starting positions as puzzle strings (to support chess960)
 let moving = false; // whether the content-script is performing a move
+let advancing = false; // whether the content-script is moving on to the next puzzle
+let diagnosis_reported = false; // whether the candidate report has already been printed (once per page)
 
 const LOCAL_CACHE = 'mephisto.startPosCache';
 const DEFAULT_POSITION = 'w*****b-r-a8*****b-n-b8*****b-b-c8*****b-q-d8*****b-k-e8*****b-b-f8*****b-n-g8*****' +
@@ -11,17 +13,27 @@ const DEFAULT_POSITION = 'w*****b-r-a8*****b-n-b8*****b-b-c8*****b-q-d8*****b-k-
 
 window.onload = () => {
     console.log('Mephisto is listening!');
-    const siteMap = {
-        'lichess.org': 'lichess',
-        'www.chess.com': 'chesscom',
-        'blitztactics.com': 'blitztactics'
-    };
-    site = siteMap[window.location.hostname];
+    site = detectSite(window.location.hostname);
     pullConfig();
     determineStartPosition();
 };
 
 chrome.runtime.onMessage.addListener(response => {
+    if (response.advance) { // a finished puzzle may still be inside its PV playback
+        advanceToNextPuzzle();
+        return;
+    }
+    if (response.diagnoseNextPuzzle) { // on demand, so this always answers
+        send_next_puzzle_diagnosis(
+            (typeof response.diagnoseNextPuzzle === 'string') ? response.diagnoseNextPuzzle : 'requested from the popup'
+        );
+        return;
+    }
+    if (response.forgetNextPuzzleSelector) { // the popup dropped a remembered selector
+        forgetNextPuzzleSelector(site, String(response.forgetNextPuzzleSelector), 'it was forgotten from the popup');
+        send_next_puzzle_diagnosis('after forgetting a selector');
+        return;
+    }
     if (moving) return;
     if (response.queryfen) {
         if (!config) return;
@@ -32,7 +44,7 @@ chrome.runtime.onMessage.addListener(response => {
         toggleMoving();
         if (config.puzzle_mode) {
             console.log(response.pv);
-            simulatePvMoves(response.pv).finally(toggleMoving);
+            simulatePvMoves(response.pv).finally(toggleMoving).then(advanceToNextPuzzle);
         } else {
             console.log(response.move);
             simulateMove(response.move).finally(toggleMoving);
@@ -569,6 +581,123 @@ function simulatePvMoves(pv) {
     }
 
     return performSimulatedPvMoveSequence();
+}
+
+// -------------------------------------------------------------------------------------------
+// Advancing to the next puzzle
+
+// The selector table, the matcher and the candidate diagnostic all live in
+// next-puzzle-controls.js, which is also loadable on its own (see its header).
+
+// A cheap fingerprint of the board as this script sees it, used to tell whether a click
+// actually moved the site on. Null means the board is busy, which is not evidence either
+// way, so callers treat it as "assume the click worked".
+function puzzleFingerprint() {
+    try {
+        return scrapePositionPuz();
+    } catch (e) {
+        return null;
+    }
+}
+
+// Prints the report for the current page and sends it to the popup, which has no room for the
+// whole thing but does show the list of selectors this site has already taught Mephisto.
+function send_next_puzzle_diagnosis(reason) {
+    const diagnosis = printNextPuzzleDiagnosis(reason, site);
+    chrome.runtime.sendMessage({
+        nextPuzzleDiagnosis: {
+            summary: summarizeNextPuzzleDiagnosis(diagnosis),
+            report: formatNextPuzzleDiagnosis(diagnosis),
+            learnedSelectors: diagnosis.learnedSelectors,
+            site: diagnosis.site,
+        },
+    });
+}
+
+function waitForNextPuzzleControl(timeout) {
+    return new Promise((resolve) => {
+        const deadline = Date.now() + timeout;
+        const poll = () => {
+            let animating = false;
+            try {
+                animating = isAnimating();
+            } catch (e) {
+                animating = false; // no board to watch: just look for the control
+            }
+            const control = (animating) ? null : findNextPuzzleControl(site);
+            if (control) {
+                resolve(control);
+            } else if (Date.now() >= deadline) {
+                resolve(null);
+            } else {
+                setTimeout(poll, animating ? 150 : 200);
+            }
+        };
+        poll();
+    });
+}
+
+// What a click turned out to do, judged by the board rather than by optimism:
+//   'advanced' -- the site moved on: the control was replaced, or the board reads as a different
+//                 position once it has settled
+//   'nothing'  -- the control is still there and the board is unchanged, within the window
+//   'unknown'  -- the board could not be read, so there is no evidence either way
+async function clickOutcome(control, before) {
+    const deadline = Date.now() + 2000;
+    let wait = Math.max(Number(config.move_time) || 1000, 1000); // first let the click land
+    while (Date.now() < deadline) {
+        await promiseTimeout(wait);
+        wait = 250; // then give a slow site time to load and settle
+        if (!control.isConnected) return 'advanced';
+        const after = puzzleFingerprint();
+        if (after !== null && after !== before) return 'advanced';
+    }
+    return (puzzleFingerprint() === null) ? 'unknown' : 'nothing';
+}
+
+// Clicks the site's "next puzzle"/"continue" control, if the site is waiting on one. The
+// control only appears once the site considers the puzzle finished, which can lag the last
+// move by an animation or a round trip, so this waits for it rather than firing once.
+async function advanceToNextPuzzle() {
+    if (advancing || !config?.puzzle_mode) return;
+    advancing = true;
+    try {
+        const control = await waitForNextPuzzleControl(6000);
+        if (!control) {
+            // Either the site advances on its own, or the selector table misses its control.
+            // Report what is actually on the page, once per page load, so a missing entry can
+            // be corrected from evidence rather than memory.
+            console.log('Puzzle finished, but no next/continue control was recognised.');
+            if (!diagnosis_reported) {
+                diagnosis_reported = true;
+                printNextPuzzleDiagnosis('no next/continue control found after the puzzle ended', site);
+            }
+            return;
+        }
+        console.log('Puzzle finished, moving on:', suggestSelector(control), control);
+        const before = puzzleFingerprint();
+        for (let attempt = 0; attempt < 2; attempt++) {
+            simulateClickSquare(control.getBoundingClientRect(), 0.5);
+            const outcome = await clickOutcome(control, before);
+            if (outcome === 'advanced') {
+                // Proof that this really is the site's control, so it goes first next time.
+                rememberNextPuzzleControl(site, control);
+                return;
+            }
+            // No reading either way (a board in the middle of its animation): assume the click
+            // worked and stop, rather than clicking whatever is now under those coordinates.
+            if (outcome === 'unknown') return;
+        }
+        // Demonstrably nothing happened, so a learned guess for this site is wrong.
+        forgetNextPuzzleControl(site, control);
+        console.log('Next-puzzle click did not take effect');
+        if (!diagnosis_reported) {
+            diagnosis_reported = true;
+            printNextPuzzleDiagnosis('the next/continue click did not take effect', site);
+        }
+    } finally {
+        advancing = false;
+    }
 }
 
 async function simulatePromotionClicks(promotion) {

@@ -24,6 +24,15 @@
 <button id="analyze" class="waves-effect waves-light btn tooltipped" data-position="right" data-tooltip="Analysis Board">
     <i class="medium material-icons">open_in_new</i>
 </button>
+<button id="diagnose" class="waves-effect waves-light btn tooltipped" data-position="left"
+        data-tooltip="List the next/continue controls on this page, and the selectors Mephisto has learned for this site (each can be forgotten)">
+    <i class="medium material-icons">info</i>
+</button>
+
+<div id="engine-alert" class="hidden">
+    <div id="engine-alert-message"></div>
+    <button id="engine-alert-dismiss" type="button" aria-label="Dismiss" title="Dismiss">&#10005;</button>
+</div>
 
 <div id="move-annotations"></div>
 <div id="response-annotations"></div>
@@ -37,6 +46,12 @@
     <div id="chess_line_2"></div>
 </div>
 <div id="evaluation"></div>
+
+<div id="puzzle-learned" class="hidden" role="region" aria-label="Next-puzzle selectors learned on this site">
+    <button id="puzzle-learned-close" type="button" aria-label="Close" title="Close">&#10005;</button>
+    <div id="puzzle-learned-title"></div>
+    <div id="puzzle-learned-list"></div>
+</div>
 </body>
 
 </html>

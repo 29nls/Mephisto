@@ -37,6 +37,7 @@
       ],
       "js": [
         "lib/lru.min.js",
+        "src/scripts/next-puzzle-controls.js",
         "src/scripts/content-script.js"
       ]
     }

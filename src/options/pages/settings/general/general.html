@@ -8,7 +8,12 @@
                         <span id="engine-label-tooltiped" class="hidden tooltipped" data-position="right"
                               data-tooltip="Mephisto communicates with a chess engine running locally on your machine
                                             to evaluate positions. NOTE: remote-engine.py (in &quot;src/scripts&quot;)
-                                            must be running and configured properly for this to work.">
+                                            must be running and configured properly for this to work.
+                                            It reports the engine's own options, which is what the settings
+                                            below are built from. Until an engine has reported its options,
+                                            the sliders offer Mephisto's own defaults and label them as
+                                            unconfirmed; a local engine reports them the next time the popup
+                                            starts it, and the backend is asked every time you pick it here.">
                             Engine <i class="material-icons info-tooltip">info</i>
                         </span>
                         <span id="engine-label-untooltiped">
@@ -61,9 +66,17 @@
                         </label>
                     </div>
                 </div>
+                <div id="remote-engine-alert" class="engine-alert hidden" role="alert">
+                    <span id="remote-engine-alert-message"></span>
+                    <span class="engine-alert-actions">
+                        <button id="remote-engine-alert-retry" type="button">Retry</button>
+                        <button id="remote-engine-alert-dismiss" type="button" title="Dismiss">&times;</button>
+                    </span>
+                </div>
                 <div class="section">
                     <label>
                         Multiple Lines (<span class="value"></span>)
+                        <span id="multiple_lines-limit-note" class="engine-range-note"></span>
                         <p class="range-field">
                             <input id="multiple_lines_range" type="range" min="1" max="5" step="1">
                         </p>
@@ -72,6 +85,7 @@
                 <div class="section">
                     <label>
                         Threads (<span class="value"></span>)
+                        <span id="threads-limit-note" class="engine-range-note"></span>
                         <p class="range-field">
                             <input id="threads_range" type="range" min="1" max="32" step="1">
                         </p>
@@ -80,6 +94,7 @@
                 <div class="section">
                     <label>
                         Memory (<span class="value"></span> MB)
+                        <span id="memory-limit-note" class="engine-range-note"></span>
                         <p class="range-field">
                             <input id="memory_range" type="range" min="32" max="512" step="32">
                         </p>
@@ -137,7 +152,9 @@
                     <label class="switch-label tooltipped" data-position="right"
                            data-tooltip="Mephisto optimizes for solving chess puzzles as quickly as possible, at the
                                          expense of accuracy. This should be enabled when autoplaying puzzle minigames,
-                                         like Chess.com's Puzzle Rush and Lichess's Puzzle Storm."
+                                         like Chess.com's Puzzle Rush and Lichess's Puzzle Storm. Requires Autoplay;
+                                         when a puzzle ends, Mephisto clicks the site's next/continue control to
+                                         carry on with the following puzzle."
                     >
                         Puzzle Mode <i class="material-icons info-tooltip">info</i>
                     </label>

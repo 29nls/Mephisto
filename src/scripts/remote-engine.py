@@ -1,6 +1,13 @@
 # Example Usages:
 #   $ python remote-engine.py /usr/bin/stockfish -o Hash:32 -o "Skill Level":15 -o SyzygyPath:"/path/to/syzygy" -p 9090
 #   $ python remote-engine.py fairy-stockfish -o UCI_Variant:crazyhouse -p 9090
+#
+# Endpoints:
+#   POST /analyse    analyse a position
+#   POST /configure  set engine options and return the resulting configuration
+#   GET  /config     the engine's current option values
+#   GET  /options    the engine's options as it announced them over UCI at startup, which is
+#                    what the extension turns into its settings sliders
 
 import argparse
 import chess.engine
@@ -80,6 +87,28 @@ def format_lines(lines):
         }
 
 
+# The engine announced its options when python-chess performed the UCI handshake; this
+# restates them in the same phrasing, so the extension can parse a remote engine's options
+# with the very same parser it uses for local ones. Options python-chess rejected as
+# malformed are not in the table, which is an accepted limitation.
+def uci_option_lines():
+    lines = []
+    for option in engine.protocol.options.values():
+        line = f'option name {option.name} type {option.type}'
+        if option.type == 'spin':
+            line += f' default {option.default} min {option.min} max {option.max}'
+        elif option.type == 'check':
+            line += f' default {"true" if option.default else "false"}'
+        elif option.type == 'combo':
+            line += f' default {option.default}'
+            for value in option.var or []:
+                line += f' var {value}'
+        elif option.type in ('string', 'filename'):
+            line += f' default {option.default}'
+        lines.append(line)
+    return lines
+
+
 def format_score(score, depth):
     return {
         'is_mate': score.is_mate(),
@@ -135,6 +164,13 @@ def configure():
             if not key.lower() in MANAGED_OPTIONS:
                 engine.configure({key: value})
         return config()
+
+
+@app.route('/options', methods=['GET'])
+def options():
+    # Read without engine_lock, like /config: the option table is filled once, during the UCI
+    # handshake, and must stay readable while an analysis holds the engine.
+    return {'options': uci_option_lines()}
 
 
 @app.route('/config', methods=['GET'])

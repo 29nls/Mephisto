@@ -6,8 +6,63 @@
     color: initial;
 }
 
-.hidden {
-    display: none;
+/* Sits next to a slider and says where its range came from, so a slider read on its own never
+   passes Mephisto's own guess off as the engine's limit. */
+.engine-range-note {
+    color: rgba(0, 0, 0, 0.54);
+    font-size: 0.9rem;
+}.hidden {
+display: none;
+}
+
+/* Shown above the sliders when the selected engine's own option list could not be obtained, so
+   the ranges on display are Mephisto's rather than the engine's. */
+.engine-alert {
+display: flex;
+align-items: flex-start;
+justify-content: space-between;
+gap: 8px;
+margin-bottom: 16px;
+padding: 10px 12px;
+border-left: 4px solid #e53935;
+border-radius: 2px;
+background-color: #ffebee;
+color: #b71c1c;
+font-size: 0.9rem;
+line-height: 1.4;
+}
+
+.engine-alert.warning {
+border-left-color: #ffb300;
+background-color: #fff8e1;
+color: #e65100;
+}
+
+/* Beats the plain .hidden rule above, which this element also carries. */
+.engine-alert.hidden {
+display: none;
+}
+
+.engine-alert-actions {
+flex: 0 0 auto;
+white-space: nowrap;
+}
+
+.engine-alert-actions button {
+padding: 0 4px;
+border: none;
+background: none;
+color: inherit;
+font-size: 0.8rem;
+line-height: 1.4;
+letter-spacing: 0.5px;
+text-transform: uppercase;
+cursor: pointer;
+}
+
+#remote-engine-alert-dismiss {
+font-size: 1.1rem;
+text-transform: none;
 }
 
 .switch-label {

@@ -72,6 +72,15 @@
                 autoplaying puzzle minigames, like Chess.com's Puzzle Rush and Lichess's Puzzle Storm, where a
                 player's score depends on solving as many puzzles as possible in a fixed timeframe.
             </p>
+            <p>
+                When a puzzle is finished (checkmate or stalemate on the board), Mephisto also clicks the site's
+                "next puzzle"/"continue" control, so it keeps working through puzzles one after another instead
+                of stopping at the end of each one. Sites that load the next puzzle on their own are left alone.
+                It remembers, per site, which control actually advanced the puzzle, so later solves go straight
+                to it (a learned control that stops working is forgotten again). The info button in the popup
+                lists what has been learned for the page you are on, with a Forget button for each entry, and
+                reports every candidate control it can see.
+            </p>
         </div>
     </div>
     <div class="col hide-on-small-only m3 xl3 offset-xl1 sticky-top">

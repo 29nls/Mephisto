@@ -1,10 +1,13 @@
 import {Chess} from '../../lib/chess.js';
+import {REMOTE_ENGINE_URL, clampOptionValue, discoverRemoteEngineOptions, parseUciOptions, rememberEngineOptions, supportsHash, supportsThreading, supportsMultiPv} from '../util/engine-limits.js';
 
 let engine;
 let board;
 let fen_cache;
 let config;
 
+let engine_option_lines = []; // `option name ...` announcements from the current handshake
+let alert_dismissed = false; // the user closed the alert for this popup
 let is_calculating = false;
 let prog = 0;
 let last_eval = {fen: '', activeLines: 0, lines: []};
@@ -74,6 +77,8 @@ document.addEventListener('DOMContentLoaded', async function () {
             }
         } else if (response.pullConfig) {
             push_config();
+        } else if (response.nextPuzzleDiagnosis) {
+            render_next_puzzle_diagnosis(response.nextPuzzleDiagnosis);
         } else if (response.click) {
             console.log(response);
             dispatch_click_event(response.x, response.y);
@@ -104,6 +109,17 @@ document.addEventListener('DOMContentLoaded', async function () {
     });
     document.getElementById('config').addEventListener('click', () => {
         window.open('/src/options/options.html', '_blank');
+    });
+    document.getElementById('diagnose').addEventListener('click', () => {
+        request_next_puzzle_diagnosis();
+    });
+    document.getElementById('puzzle-learned-close').addEventListener('click', () => {
+        document.getElementById('puzzle-learned').classList.add('hidden');
+    });
+    document.getElementById('engine-alert-dismiss').addEventListener('click', () => {
+        // Dismissed for this popup: a backend that is still down should not keep interrupting.
+        alert_dismissed = true;
+        document.getElementById('engine-alert').classList.add('hidden');
     });
 
     // initialize materialize
@@ -183,19 +199,29 @@ async function initialize_engine() {
     }
 
     if (config.engine === 'remote') {
-        request_remote_configure({
-            "Hash": config.memory,
-            "Threads": config.threads,
-            "MultiPV": config.multiple_lines,
-        });
+        // Ask the backend which options the engine behind it actually has before configuring
+        // it, so both the sliders and the payload below describe the real remote engine rather
+        // than a built-in guess (see util/engine-limits.js).
+        report_remote_engine_problem(await discoverRemoteEngineOptions());
+        request_remote_configure(remote_config_payload()).catch(
+            (error) => report_remote_request_failure('configure', error)
+        );
     } else {
-        if (config.engine !== 'stockfish-16-nnue-40' && config.engine !== 'stockfish-6') { // crashes for some reason
-            send_engine_uci(`setoption name Hash value ${config.memory}`);
+        // Ask for the engine's option list. Its answer is cached by on_engine_response and
+        // drives the settings sliders, so a re-vendored engine describes itself instead of
+        // needing an entry in util/engine-limits.js.
+        send_engine_uci('uci');
+        // Every option is clamped to what the engine claims to accept, never above a wasm
+        // heap that aborts when asked to allocate more Hash than it has.
+        if (supportsHash(config.engine)) {
+            send_engine_uci(`setoption name Hash value ${clampOptionValue(config.engine, 'hash', config.memory)}`);
         }
-        if (config.engine !== 'stockfish-6') {
-            send_engine_uci(`setoption name Threads value ${config.threads}`);
+        if (supportsThreading(config.engine)) {
+            send_engine_uci(`setoption name Threads value ${clampOptionValue(config.engine, 'threads', config.threads)}`);
         }
-        send_engine_uci(`setoption name MultiPV value ${config.multiple_lines}`);
+        if (supportsMultiPv(config.engine)) {
+            send_engine_uci(`setoption name MultiPV value ${clampOptionValue(config.engine, 'multipv', config.multiple_lines)}`);
+        }
         send_engine_uci('ucinewgame');
         send_engine_uci('isready');
     }
@@ -237,6 +263,12 @@ function on_engine_best_move(best, threat, isTerminal=false) {
             } else {
                 update_best_move('Draw', '');
             }
+        }
+        if (config.puzzle_mode && config.autoplay) {
+            // The puzzle is over (mate or stalemate). Puzzle sites usually wait for a click
+            // on their "next"/"continue" control before the next puzzle appears, so ask the
+            // content-script to find and click it.
+            request_puzzle_advance();
         }
     } else if (config.simon_says_mode) {
         if (toplay.toLowerCase() === board.orientation()) {
@@ -281,8 +313,8 @@ function on_engine_best_move(best, threat, isTerminal=false) {
                 draw_threat();
             }
         }
-        if (config.autoplay && isTerminal) {
-            request_automove(best);
+        if (config.autoplay && isTerminal && best !== '(none)') {
+            request_automove(best); // (none) means the game is over: nothing to click
         }
     }
 
@@ -312,6 +344,17 @@ function on_engine_response(message) {
         last_eval = Object.assign(last_eval, message);
         on_engine_evaluation(last_eval);
         on_engine_best_move(last_eval.bestmove, last_eval.threat, true);
+        return;
+    }
+
+    if (typeof message === 'string' && message.startsWith('option name')) {
+        // Collect what the engine says it supports; uciok below turns this into the
+        // capability cache that drives the settings sliders.
+        engine_option_lines.push(message.trim());
+        return;
+    } else if (typeof message === 'string' && message.trim() === 'uciok') {
+        rememberEngineOptions(config.engine, parseUciOptions(engine_option_lines));
+        engine_option_lines = [];
         return;
     }
 
@@ -376,11 +419,10 @@ function on_new_pos(fen, startFen, moves) {
     console.log("on_new_pos", fen, startFen, moves);
     toggle_calculating(true);
     if (config.engine === 'remote') {
-        if (moves) {
-            request_remote_analysis(startFen, config.compute_time, moves).then(on_engine_response);
-        } else {
-            request_remote_analysis(fen, config.compute_time).then(on_engine_response);
-        }
+        const analysis = (moves)
+            ? request_remote_analysis(startFen, config.compute_time, moves)
+            : request_remote_analysis(fen, config.compute_time);
+        analysis.then(on_engine_response).catch((error) => report_remote_request_failure('analyse', error));
     } else {
         send_engine_uci('stop');
         if (moves) {
@@ -517,6 +559,127 @@ function request_automove(move) {
         : {automove: true, move: move};
     chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
         chrome.tabs.sendMessage(tabs[0].id, message);
+    });
+}
+
+// The remote engine cannot be used, or described, without its backend, so a failure is shown
+// instead of quietly leaving built-in option ranges in place.
+function show_engine_alert(headline, detail, severity = 'error') {
+    if (alert_dismissed) return;
+    const alert = document.getElementById('engine-alert');
+    if (!alert.classList.contains('hidden')) return; // one problem at a time; the first is the real one
+    alert.classList.toggle('warning', severity === 'warning');
+    document.getElementById('engine-alert-message').innerHTML = `<b>${headline}</b><br>${detail}`;
+    alert.classList.remove('hidden');
+}
+
+function report_remote_engine_problem(discovery) {
+    if (discovery.optionsKnown) return;
+    if (!discovery.reachable) {
+        show_engine_alert(
+            'Remote engine not reachable on port 9090',
+            `${discovery.reason} Start remote-engine.py with your engine; analysis will not work until then.`
+        );
+        return;
+    }
+    show_engine_alert(
+        'Remote engine did not report its options',
+        `${discovery.reason} ` + (discovery.hadCache
+            ? 'Mephisto keeps the ranges this backend reported earlier.'
+            : 'Mephisto falls back to built-in option ranges, which may not match your engine.'),
+        'warning'
+    );
+}
+
+function report_remote_request_failure(request_name, error) {
+    show_engine_alert(
+        'Remote engine not reachable on port 9090',
+        `The ${request_name} request failed (${error?.message || error}). ` +
+        'Start remote-engine.py with your engine; analysis will not work until then.'
+    );
+}
+
+// What this site has already taught Mephisto about its next-puzzle control, with a Forget button
+// per selector: a wrong entry can otherwise only be dropped by another click failing on it.
+function render_next_puzzle_diagnosis(diagnosis) {
+    // The details are long and belong somewhere they can be copied from.
+    console.log(diagnosis.report.join('\n'));
+    update_best_move(diagnosis.summary, 'Full report is in the page console.');
+    render_learned_selectors(diagnosis);
+}
+
+function render_learned_selectors(diagnosis) {
+    const learned = Array.isArray(diagnosis.learnedSelectors) ? diagnosis.learnedSelectors : [];
+    document.getElementById('puzzle-learned-title').textContent = learned.length
+        ? `Learned on ${diagnosis.site} - tried before the built-in selectors:`
+        : `Nothing learned on ${diagnosis.site} yet`;
+    document.getElementById('puzzle-learned-list').replaceChildren(...(learned.length
+        ? learned.map(learned_selector_row)
+        : [learned_note('A control is remembered here once a click on it really advanced a puzzle.')]));
+    document.getElementById('puzzle-learned').classList.remove('hidden');
+}
+
+function learned_note(text) {
+    const note = document.createElement('div');
+    note.id = 'puzzle-learned-empty';
+    note.textContent = text;
+    return note;
+}
+
+function learned_selector_row(selector) {
+    const row = document.createElement('div');
+    row.classList.add('puzzle-learned-row');
+    const code = document.createElement('span');
+    code.classList.add('puzzle-learned-selector');
+    // A selector is built from the page's own attributes, so it goes in as text, never as markup.
+    code.textContent = selector;
+    code.title = selector;
+    const forget = document.createElement('button');
+    forget.type = 'button';
+    forget.textContent = 'Forget';
+    forget.addEventListener('click', () => request_forget_selector(selector, forget));
+    row.append(code, forget);
+    return row;
+}
+
+// A content script that receives a message and does not reply closes the port, which surfaces as
+// a lastError too - so only a genuinely absent receiver means there is no content script here.
+function content_script_missing() {
+    return /Receiving end does not exist|Could not establish connection/.test(chrome.runtime.lastError?.message || '');
+}
+
+function report_missing_content_script() {
+    update_best_move('No Mephisto content-script on this tab. Open a chess puzzle page first.', '');
+}
+
+// Forgetting is answered with a fresh diagnosis, which re-renders this list from the page's own
+// storage - so the popup never has to keep its own copy of what is remembered.
+function request_forget_selector(selector, button) {
+    button.disabled = true;
+    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
+        chrome.tabs.sendMessage(tabs[0].id, {forgetNextPuzzleSelector: selector}, () => {
+            if (content_script_missing()) {
+                button.disabled = false;
+                report_missing_content_script();
+            }
+        });
+    });
+}
+
+// Asks the content-script to list every control on the page that could be the site's
+// "next puzzle"/"continue" control, so the selector table can be corrected from evidence.
+function request_next_puzzle_diagnosis() {
+    update_best_move('Looking for next/continue controls on this page...', '');
+    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
+        chrome.tabs.sendMessage(tabs[0].id, {diagnoseNextPuzzle: 'requested from the popup'}, () => {
+            if (content_script_missing()) report_missing_content_script();
+        });
+    });
+}
+
+function request_puzzle_advance() {
+    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
+        chrome.tabs.sendMessage(tabs[0].id, {advance: true});
     });
 }
 
@@ -740,16 +903,36 @@ async function request_backend_move(x0, y0, x1, y1) {
     return call_backend('http://localhost:8080/performMove', {x0: x0, y0: y0, x1: x1, y1: y1});
 }
 
+// Only the options the remote engine announced are sent, each clamped to that engine's own
+// range: the same resolver the local `setoption` calls go through.
+function remote_config_payload() {
+    const payload = {};
+    if (supportsHash('remote')) {
+        payload.Hash = clampOptionValue('remote', 'hash', config.memory);
+    }
+    if (supportsThreading('remote')) {
+        payload.Threads = clampOptionValue('remote', 'threads', config.threads);
+    }
+    if (supportsMultiPv('remote')) {
+        payload.MultiPV = clampOptionValue('remote', 'multipv', config.multiple_lines);
+    }
+    return payload;
+}
+
 async function request_remote_configure(options) {
-    return call_backend('http://localhost:9090/configure', options).then(res => res.json());
+    return call_backend(`${REMOTE_ENGINE_URL}/configure`, options).then(res => res.json());
 }
 
 async function request_remote_analysis(fen, time, moves = null) {
-    return call_backend('http://localhost:9090/analyse', {
+    const response = await call_backend(`${REMOTE_ENGINE_URL}/analyse`, {
         fen: fen,
         moves: moves,
         time: time,
-    }).then(res => res.json());
+    });
+    if (!response.ok) {
+        throw new Error(`/analyse answered HTTP ${response.status}`);
+    }
+    return response.json();
 }
 
 async function call_backend(url, data) {
