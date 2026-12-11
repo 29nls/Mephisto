@@ -1,9 +1,10 @@
 {
   "update_url": "https://clients2.google.com/service/update2/crx",
   "manifest_version": 3,
+  "minimum_chrome_version": "114",
   "name": "Mephisto Chess Extension",
   "description": "Next best move analysis for your favorite chess websites",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "homepage_url": "https://github.com/AlexPetrusca/Mephisto",
   "author": "Alex Petrusca",
   "icons": {
@@ -19,11 +20,19 @@
       "48": "res/icons/icon48.png",
       "128": "res/icons/icon128.png"
     },
-    "default_popup": "src/popup/popup.html",
-    "options_page": "src/options/options.html"
+    "default_title": "Open Mephisto"
+  },
+  "side_panel": {
+    "default_path": "src/popup/popup.html"
+  },
+  "sidebar_action": {
+    "default_panel": "src/popup/popup.html",
+    "default_title": "Mephisto",
+    "default_icon": "res/icons/icon48.png"
   },
   "permissions": [
-    "debugger"
+    "debugger",
+    "sidePanel"
   ],
   "background": {
     "service_worker": "src/scripts/background-script.js"

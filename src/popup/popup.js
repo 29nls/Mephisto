@@ -12,6 +12,8 @@ let is_calculating = false;
 let prog = 0;
 let last_eval = {fen: '', activeLines: 0, lines: []};
 let turn = ''; // 'w' | 'b'
+let tracked_tab_id = null; // tab the panel talks to; updated on activation and by sender.tab
+let tracked_window_id = null;
 
 document.addEventListener('DOMContentLoaded', async function () {
     // load extension configurations from localStorage
@@ -45,6 +47,11 @@ document.addEventListener('DOMContentLoaded', async function () {
         board: JSON.parse(localStorage.getItem('board')) || 'brown',
         coordinates: JSON.parse(localStorage.getItem('coordinates')) || false,
     };
+    track_active_tab();
+    chrome.tabs.onActivated.addListener(({tabId, windowId}) => {
+        if (windowId === tracked_window_id) { tracked_tab_id = tabId; request_fen(); }
+    });
+    chrome.tabs.onRemoved.addListener(tabId => { if (tabId === tracked_tab_id) tracked_tab_id = null; });
     push_config();
 
     // init chess board
@@ -59,6 +66,13 @@ document.addEventListener('DOMContentLoaded', async function () {
         draggable: false
     });
 
+    let last_board_width = 0;
+    new ResizeObserver(() => {
+        const width = document.getElementById('board-wrap').clientWidth;
+        if (width && width !== last_board_width) { last_board_width = width; board.resize(); }
+        sync_overlay_size();
+    }).observe(document.getElementById('board-wrap'));
+
     // init fen LRU cache
     fen_cache = new LRU(100);
 
@@ -66,11 +80,13 @@ document.addEventListener('DOMContentLoaded', async function () {
     await initialize_engine();
 
     // listen to messages from content-script
-    chrome.runtime.onMessage.addListener(function (response) {
+    chrome.runtime.onMessage.addListener(function (response, sender) {
+        if (sender.tab?.id != null) tracked_tab_id = sender.tab.id;
         if (response.fenresponse && response.dom !== 'no') {
             if (board.orientation() !== response.orient) {
                 board.orientation(response.orient);
             }
+                sync_overlay_size();
             const {fen, startFen, moves} = parse_position_from_response(response.dom);
             if (last_eval.fen !== fen) {
                 on_new_pos(fen, startFen, moves);
@@ -547,19 +563,36 @@ function update_best_move(line1, line2) {
     }
 }
 
-function request_fen() {
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, {queryfen: true});
+// The panel outlives tab switches, so remember its tab instead of querying the active tab on
+// every poll; sender.tab and onActivated keep this honest.
+function track_active_tab() {
+    chrome.windows.getCurrent(win => {
+        tracked_window_id = win?.id ?? null;
+        chrome.tabs.query({active: true, currentWindow: true}, tabs => { tracked_tab_id = tabs[0]?.id ?? null; });
     });
+}
+
+function send_to_content(message, callback) {
+    const deliver = tabId => {
+        // No callback means promise style: swallow missing-receiver rejections (panel on a non-chess tab).
+        chrome.tabs.sendMessage(tabId, message, callback)?.catch?.(() => {});
+    };
+    if (tracked_tab_id != null) { deliver(tracked_tab_id); return; }
+    chrome.tabs.query({active: true, currentWindow: true}, tabs => {
+        tracked_tab_id = tabs[0]?.id ?? null;
+        if (tabs[0]) deliver(tabs[0].id);
+    });
+}
+
+function request_fen() {
+    send_to_content({queryfen: true});
 }
 
 function request_automove(move) {
     const message = (config.puzzle_mode)
         ? {automove: true, pv: last_eval.lines[0].pv.split(' ') || [move]}
         : {automove: true, move: move};
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, message);
-    });
+    send_to_content(message);
 }
 
 // The remote engine cannot be used, or described, without its backend, so a failure is shown
@@ -656,43 +689,33 @@ function report_missing_content_script() {
 // storage - so the popup never has to keep its own copy of what is remembered.
 function request_forget_selector(selector, button) {
     button.disabled = true;
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, {forgetNextPuzzleSelector: selector}, () => {
+    send_to_content({forgetNextPuzzleSelector: selector}, () => {
             if (content_script_missing()) {
                 button.disabled = false;
                 report_missing_content_script();
             }
         });
-    });
 }
 
 // Asks the content-script to list every control on the page that could be the site's
 // "next puzzle"/"continue" control, so the selector table can be corrected from evidence.
 function request_next_puzzle_diagnosis() {
     update_best_move('Looking for next/continue controls on this page...', '');
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, {diagnoseNextPuzzle: 'requested from the popup'}, () => {
+    send_to_content({diagnoseNextPuzzle: 'requested from the popup'}, () => {
             if (content_script_missing()) report_missing_content_script();
         });
-    });
 }
 
 function request_puzzle_advance() {
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, {advance: true});
-    });
+    send_to_content({advance: true});
 }
 
 function request_console_log(message) {
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, {consoleMessage: message});
-    });
+    send_to_content({consoleMessage: message});
 }
 
 function push_config() {
-    chrome.tabs.query({active: true, currentWindow: true}, function (tabs) {
-        chrome.tabs.sendMessage(tabs[0].id, {pushConfig: true, config: config});
-    });
+    send_to_content({pushConfig: true, config: config});
 }
 
 function draw_moves() {
@@ -780,8 +803,6 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
         const coord = get_coord(move.substring(2, 4));
         const x = 0.5 + (coord.x - 1);
         const y = 8 - (0.5 + (coord.y - 1));
-        const imgX = 43 * (coord.x - 1);
-        const imgY = 43 * (8 - coord.y);
 
         const MAX_STROKE = 0.25;
         stroke_width = 0.1 * stroke_width / MAX_STROKE;
@@ -792,9 +813,8 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
         const [pieceSet, ext] = config.pieces.split('.');
         const piecePath = `/res/chesspieces/${pieceSet}/${pieceIdentifier}.${ext}`
         overlay.innerHTML += `
-            <img style='position: absolute; z-index: -1; left: ${imgX}px; top: ${imgY}px; opacity: 0.4;' width='43px'
-                height='43px' src='${piecePath}' alt='${pieceIdentifier}'>
-            <svg style='position: absolute; z-index: -1; left: 0; top: 0;' width='344px' height='344px' viewBox='0, 0, 8, 8'>
+            <img style='position: absolute; z-index: -1; left: ${(coord.x - 1) * 12.5}%; top: ${(8 - coord.y) * 12.5}%; width: 12.5%; height: 12.5%; opacity: 0.4;' src='${piecePath}' alt='${pieceIdentifier}'>
+            <svg style='position: absolute; z-index: -1; left: 0; top: 0;' width='100%' height='100%' viewBox='0, 0, 8, 8'>
                 <circle cx='${x}' cy='${y}' r='${0.45 + stroke_diff}' fill='transparent' opacity='0.4' stroke='${color}' stroke-width='${stroke_width}' />
             </svg>
         `;
@@ -815,7 +835,7 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
 
         const marker_id = color.replace(/[ ,()]/g, '-');
         overlay.innerHTML += `
-            <svg style='position: absolute; z-index: -1; left: 0; top: 0;' width='344px' height='344px' viewBox='0, 0, 8, 8'>
+            <svg style='position: absolute; z-index: -1; left: 0; top: 0;' width='100%' height='100%' viewBox='0, 0, 8, 8'>
                 <defs>
                     <marker id='arrow-${marker_id}' markerWidth='13' markerHeight='13' refX='1' refY='7' orient='auto'>
                         <path d='M1,5.75 L3,7 L1,8.25' fill='${color}' />
@@ -827,16 +847,28 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
         `;
 
         if (move.length === 5) {
-            const imgX = 43 * (coords.x1 - 1);
-            const imgY = 43 * (8 - coords.y1);
             const pieceIdentifier = turn + move[4];
             const [pieceSet, ext] = config.pieces.split('.');
             const piecePath = `/res/chesspieces/${pieceSet}/${pieceIdentifier}.${ext}`;
             overlay.innerHTML += `
-                <img style='position: absolute; z-index: -1; left: ${imgX}px; top: ${imgY}px; opacity: 0.4;' width='43px'
-                    height='43px' src='${piecePath}' alt='${pieceIdentifier}'>
+                <img style='position: absolute; z-index: -1; left: ${(coords.x1 - 1) * 12.5}%; top: ${(8 - coords.y1) * 12.5}%; width: 12.5%; height: 12.5%; opacity: 0.4;' src='${piecePath}' alt='${pieceIdentifier}'>
             `;
         }
+    }
+}
+
+// Overlays are % of board-wrap; align them to the bordered inner board (notation gutter included).
+function sync_overlay_size() {
+    const inner = document.querySelector('#board .board-b72b1');
+    const wrap = document.getElementById('board-wrap');
+    if (!inner || !wrap) return;
+    const b = inner.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+    if (!b.width || !w.width) return;
+    for (const el of [document.getElementById('move-annotations'), document.getElementById('response-annotations')]) {
+        el.style.left = (b.left - w.left) / w.width * 100 + '%';
+        el.style.top = (b.top - w.top) / w.height * 100 + '%';
+        el.style.width = b.width / w.width * 100 + '%';
+        el.style.height = b.height / w.height * 100 + '%';
     }
 }
 
@@ -868,32 +900,14 @@ async function dispatch_click_event(x, y) {
 }
 
 async function request_debugger_click(x, y) {
-    chrome.tabs.query({active: true, currentWindow: true}, (tabs) => {
-        const debugee = {tabId: tabs[0].id};
-        chrome.debugger.attach(debugee, '1.3', async () => {
-            await dispatch_mouse_event(debugee, 'Input.dispatchMouseEvent', {
-                type: 'mousePressed',
-                button: 'left',
-                clickCount: 1,
-                x: x,
-                y: y,
-            });
-            await dispatch_mouse_event(debugee, 'Input.dispatchMouseEvent', {
-                type: 'mouseReleased',
-                button: 'left',
-                clickCount: 1,
-                x: x,
-                y: y,
-            });
-        });
-    });
+    if (tracked_tab_id == null) return;
+    // The service worker owns debugger attach/detach; the panel only asks.
+    const response = await new Promise(resolve => {
+        chrome.runtime.sendMessage({from: 'popup', debuggerClick: {tabId: tracked_tab_id, x, y}}, resolve);
+    }).catch(() => null);
+    if (!response?.ok) console.log('Debugger click failed', response?.error || response);
 }
 
-async function dispatch_mouse_event(debugee, mouseEvent, mouseEventOpts) {
-    return new Promise(resolve => {
-        chrome.debugger.sendCommand(debugee, mouseEvent, mouseEventOpts, resolve);
-    });
-}
 
 async function request_backend_click(x, y) {
     return call_backend(`http://localhost:8080/performClick`, {x: x, y: y});

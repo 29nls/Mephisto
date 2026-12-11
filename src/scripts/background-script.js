@@ -1,7 +1,41 @@
-chrome.runtime.onMessage.addListener(function (msg, sender) {
-  if ((msg.from === 'content') && (msg.subject === 'showPageAction')) {
-    chrome.pageAction.show(sender.tab.id);
-  }
+// ponytail: Firefox has no chrome.sidePanel; manifest sidebar_action opens the panel on action click there.
+chrome.sidePanel?.setPanelBehavior({openPanelOnActionClick: true})?.catch(() => {});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg?.from !== 'popup' || !msg.debuggerClick) return;
+    dispatch_debugger_click(msg.debuggerClick, sendResponse);
+    return true; // async sendResponse
 });
 
+async function dispatch_debugger_click({tabId, x, y}, sendResponse) {
+    if (!Number.isInteger(tabId) || !Number.isFinite(x) || !Number.isFinite(y)) {
+        sendResponse({ok: false, error: 'bad debugger click'});
+        return;
+    }
+    const debugee = {tabId};
+    try {
+        await debugger_call('attach', debugee, '1.3');
+    } catch (e) {
+        sendResponse({ok: false, error: e.message});
+        return;
+    }
+    try {
+        await debugger_call('sendCommand', debugee, 'Input.dispatchMouseEvent', {type: 'mousePressed', button: 'left', clickCount: 1, x, y});
+        await debugger_call('sendCommand', debugee, 'Input.dispatchMouseEvent', {type: 'mouseReleased', button: 'left', clickCount: 1, x, y});
+        sendResponse({ok: true});
+    } catch (e) {
+        sendResponse({ok: false, error: e.message});
+    } finally {
+        // ponytail: only detach we attached; DevTools' own session must survive.
+        await debugger_call('detach', debugee).catch(() => {});
+    }
+}
 
+function debugger_call(method, debugee, ...args) {
+    return new Promise((resolve, reject) => {
+        chrome.debugger[method](debugee, ...args, result => {
+            const err = chrome.runtime.lastError;
+            err ? reject(new Error(err.message)) : resolve(result);
+        });
+    });
+}

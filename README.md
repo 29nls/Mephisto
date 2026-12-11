@@ -19,13 +19,13 @@ Mephisto is a browser extension that provides next-best-move analysis and can au
 <br>
 <br>
 
-Click the Mephisto icon to open its popup window. It will automatically detect and analyze the current chess position on the page.
+Click the Mephisto icon to open its side panel, which stays open beside the page while you play. It will automatically detect and analyze the current chess position on the page.
 
 For quick access, pin Mephisto to Chrome’s toolbar:
 1. Click the puzzle icon next to Chrome’s address bar.
 2. Find "Mephisto Chess Extension" and click the pin icon next to it.
 
-Note: The popup window will close if you click outside of it. To keep it open, right-click the pinned Mephisto icon and select "Inspect Popup."
+Note: The side panel stays open until you close it with its X button or click the Mephisto icon again. Drag its edge to resize the board.
 
 For more details, visit the [Getting Started](https://github.com/AlexPetrusca/Mephisto/wiki/Getting-Started) guide.
 
