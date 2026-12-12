@@ -1,5 +1,6 @@
 import {Chess} from '../../lib/chess.js';
 import {REMOTE_ENGINE_URL, clampOptionValue, discoverRemoteEngineOptions, parseUciOptions, rememberEngineOptions, supportsHash, supportsThreading, supportsMultiPv} from '../util/engine-limits.js';
+import {addVisibleMs, loadUsage, recordEvent, saveUsage, scoreUsage} from '../util/usage-gate.js';
 
 let engine;
 let board;
@@ -14,6 +15,7 @@ let last_eval = {fen: '', activeLines: 0, lines: []};
 let turn = ''; // 'w' | 'b'
 let tracked_tab_id = null; // tab the panel talks to; updated on activation and by sender.tab
 let tracked_window_id = null;
+let usage = null; // local-only usage gate (see util/usage-gate.js)
 
 document.addEventListener('DOMContentLoaded', async function () {
     // load extension configurations from localStorage
@@ -48,6 +50,27 @@ document.addEventListener('DOMContentLoaded', async function () {
         coordinates: JSON.parse(localStorage.getItem('coordinates')) || false,
     };
     track_active_tab();
+    usage = loadUsage();
+    recordEvent(usage, 'session');
+    saveUsage(usage);
+    console.log('Mephisto usage gate', scoreUsage(usage));
+    let visible_since = (document.visibilityState === 'visible') ? Date.now() : null;
+    const flush_visible_time = () => {
+        if (visible_since == null) return;
+        addVisibleMs(usage, Date.now() - visible_since);
+        visible_since = Date.now();
+        saveUsage(usage);
+    };
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            visible_since = Date.now();
+        } else {
+            flush_visible_time();
+            visible_since = null;
+        }
+    });
+    window.addEventListener('pagehide', flush_visible_time);
+    setInterval(flush_visible_time, 30000);
     chrome.tabs.onActivated.addListener(({tabId, windowId}) => {
         if (windowId === tracked_window_id) { tracked_tab_id = tabId; request_fen(); }
     });
@@ -433,6 +456,7 @@ function on_engine_response(message) {
 
 function on_new_pos(fen, startFen, moves) {
     console.log("on_new_pos", fen, startFen, moves);
+    record_usage('analysis');
     toggle_calculating(true);
     if (config.engine === 'remote') {
         const analysis = (moves)
@@ -584,6 +608,12 @@ function send_to_content(message, callback) {
     });
 }
 
+function record_usage(event) {
+    if (!usage) return;
+    recordEvent(usage, event);
+    saveUsage(usage);
+}
+
 function request_fen() {
     send_to_content({queryfen: true});
 }
@@ -593,6 +623,7 @@ function request_automove(move) {
         ? {automove: true, pv: last_eval.lines[0].pv.split(' ') || [move]}
         : {automove: true, move: move};
     send_to_content(message);
+    record_usage('action');
 }
 
 // The remote engine cannot be used, or described, without its backend, so a failure is shown
@@ -708,6 +739,7 @@ function request_next_puzzle_diagnosis() {
 
 function request_puzzle_advance() {
     send_to_content({advance: true});
+    record_usage('action');
 }
 
 function request_console_log(message) {

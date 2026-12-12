@@ -1,6 +1,7 @@
 import {define} from "../../../framework/require.js";
 import {SettingsPage} from "../../../util/SettingsPage.js";
 import {ENGINE_OPTIONS_CACHE_KEY, SLIDER_RANGES, discoverRemoteEngineOptions, engineOption, engineOptionsAreCached} from "../../../../util/engine-limits.js";
+import {clearUsage, loadUsage, scoreUsage} from "../../../../util/usage-gate.js";
 
 class GeneralSettings extends SettingsPage {
     init() {
@@ -181,6 +182,38 @@ class GeneralSettings extends SettingsPage {
             apply_options();
             refresh_remote_options();
         })
+        this.renderUsageGate();
+    }
+
+    // The usage gate is local heuristics, so the whole section stays visible: what each signal
+    // counted, where it stands, and the export/clear controls that keep it in the user's hands.
+    renderUsageGate() {
+        const gate = scoreUsage(loadUsage());
+        const verdicts = {
+            collecting: `Collecting: ${gate.remaining_sessions} more session(s) before the gate opens`,
+            continue: 'Gate: continue building',
+            redistribute: 'Gate: redistribute - reach more players before adding features',
+        };
+        document.getElementById('usage-score').textContent = `Score ${gate.total}/${gate.max} - ${verdicts[gate.verdict]}`;
+        document.getElementById('usage-signals').replaceChildren(...gate.signals.map(signal => {
+            const row = document.createElement('div');
+            row.textContent = `${signal.points}/${signal.max} - ${signal.label}: ${signal.value} (target ${signal.target})`;
+            return row;
+        }));
+        document.getElementById('usage-export').addEventListener('click', () => this.exportUsage());
+        document.getElementById('usage-clear').addEventListener('click', () => {
+            clearUsage();
+            this.renderUsageGate();
+        });
+    }
+
+    exportUsage() {
+        const blob = new Blob([JSON.stringify(loadUsage(), null, 2)], {type: 'application/json'});
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'mephisto-usage.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     }
 }
 

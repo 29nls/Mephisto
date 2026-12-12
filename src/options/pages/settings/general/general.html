@@ -230,6 +230,20 @@
                         </label>
                     </div>
                 </div>
+                <div id="usage" class="scrollspy">
+                    <h3 class="header">Usage Gate</h3>
+                    <p>
+                        Six usage signals, stored in this browser only, decide whether Mephisto keeps adding
+                        features or works on reaching more players first. The score is a heuristic, not a
+                        measurement of learning.
+                    </p>
+                    <div id="usage-score" class="section"></div>
+                    <div id="usage-signals" class="section"></div>
+                    <div class="flex-group flex-small-gap">
+                        <button id="usage-export" type="button" class="waves-effect waves-light btn">Export Usage JSON</button>
+                        <button id="usage-clear" type="button" class="waves-effect waves-light btn">Clear Usage Data</button>
+                    </div>
+                </div>
             </div>
         </div>
         <div class="big-section">
@@ -246,6 +260,9 @@
                 </li>
                 <li>
                     <a href="#autoplay">Autoplay</a>
+                </li>
+                <li>
+                    <a href="#usage">Usage Gate</a>
                 </li>
             </ul>
         </div>
