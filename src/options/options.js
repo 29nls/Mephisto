@@ -19,9 +19,9 @@ document.addEventListener('DOMContentLoaded', function () {
     const stylesheetsElem = document.querySelector('head');
 
     function onClick(e) {
-        injectPage(e.target.hash.substring(1));
-        if (e.target.id === 'logo-container') {
-            e.target.parentElement.classList.remove('active');
+        injectPage(e.currentTarget.hash.substring(1));
+        if (e.currentTarget.id === 'logo-link') {
+            e.currentTarget.parentElement.classList.remove('active');
             document.getElementById('about').parentElement.classList.add('active');
         }
     }
@@ -44,14 +44,20 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
+    let injectSeq = 0;
+
     async function injectPage(pagePath) {
-        updateActiveTab(document.getElementById(pagePath));
+        const navElem = document.getElementById(pagePath);
+        if (!navElem) return;
+        const seq = ++injectSeq;
+        updateActiveTab(navElem);
         const title = pagePath.substring(pagePath.lastIndexOf('/') + 1);
         const path = pagePath.substring(0, pagePath.lastIndexOf('/') + 1) + title;
         const componentPath = `pages/${path}/${title}`;
 
         // inject html
         const pageBody = await require(componentPath, 'html');
+        if (seq !== injectSeq) return; // a newer navigation superseded this one
         contentElem.innerHTML = pageBody.innerHTML;
         activeScrollspies?.forEach(scrollspy => scrollspy.destroy());
         activeScrollspies = M.ScrollSpy.init(document.querySelectorAll('.scrollspy'), {});
@@ -72,6 +78,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
         // inject js
         const pageModule = await require(componentPath);
+        if (seq !== injectSeq) return; // a newer navigation superseded this one
         pageModule.page?.onInit();
 
         // inject page title

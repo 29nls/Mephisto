@@ -196,6 +196,7 @@ html, body {
     left: 0;
     width: 100%;
     height: 100%;
+    pointer-events: none; /* overlays cover the board, so guess clicks must pass through to it */
 }
 
 #response-annotations {
@@ -205,6 +206,38 @@ html, body {
     left: 0;
     width: 100%;
     height: 100%;
+    pointer-events: none;
+}
+
+#guess {
+    margin: 6px 5px 0;
+    font: 14px/18px 'Roboto', sans-serif;
+    text-align: center;
+}
+
+#guess.hidden {
+    display: none;
+}
+
+#guess-status {
+    margin-bottom: 4px;
+}
+
+#guess button {
+    padding: 0 10px;
+    border: none;
+    border-radius: 2px;
+    background-color: #26a69a;
+    color: #ffffff;
+    font: 13px/24px 'Roboto', sans-serif;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+/* The picked square of a guess, above the board's own colours. */
+#board .square-55d63.guess-selected {
+    box-shadow: inset 0 0 0 4px #004db8;
 }
 
 #moves {

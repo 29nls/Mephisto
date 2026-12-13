@@ -44,8 +44,13 @@ export class FormElement {
             this.elem.dispatchEvent(new Event('change'));
         } else if (this.type === 'select') {
             this.elem.value = val;
-            this.elem.parentElement.querySelector('input').value =
-                this.elem.querySelector(`option[value="${val}"]`).innerText;
+            // A stored value that is no longer among the options (renamed engine, pieces
+            // set, ...) must not crash the settings page over the label lookup.
+            const option = [...this.elem.options].find(candidate => candidate.value === String(val));
+            const labelInput = this.elem.parentElement?.querySelector('input');
+            if (option && labelInput) {
+                labelInput.value = option.innerText;
+            }
             this.elem.dispatchEvent(new Event('change'));
         }
     }

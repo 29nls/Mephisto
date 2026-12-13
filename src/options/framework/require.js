@@ -1,4 +1,8 @@
 const moduleMap = {};
+const pendingMap = {};
+// define() carries no path, so moduleMap.latest can only be attributed safely while a
+// single script load is in flight: serialize loads through this chain.
+let loadChain = Promise.resolve();
 
 export async function require(path, type = 'js') {
     switch (type) {
@@ -19,7 +23,8 @@ export function define(module) {
 
 async function requirejs(path) {
     if (moduleMap[path]) return moduleMap[path];
-    return new Promise(resolve => {
+    if (pendingMap[path]) return pendingMap[path];
+    const load = loadChain.then(() => new Promise((resolve, reject) => {
         const script = document.createElement('script');
         script.id = `${path}-script`;
         script.src = `${path}.js`;
@@ -31,8 +36,17 @@ async function requirejs(path) {
             moduleMap[path] = moduleMap.latest;
             resolve(moduleMap[path]);
         }
+        script.onerror = () => reject(new Error(`Failed to load ${path}.js`));
         document.body.appendChild(script);
+    })).then(module => {
+        moduleMap[path] = module;
+        return module;
+    }).finally(() => {
+        delete pendingMap[path];
     });
+    pendingMap[path] = load;
+    loadChain = load.catch(() => {});
+    return load;
 }
 
 async function requirecss(path) {

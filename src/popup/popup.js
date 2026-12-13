@@ -16,6 +16,8 @@ let turn = ''; // 'w' | 'b'
 let tracked_tab_id = null; // tab the panel talks to; updated on activation and by sender.tab
 let tracked_window_id = null;
 let usage = null; // local-only usage gate (see util/usage-gate.js)
+let guess_pending = false; // analysis hidden until the move is guessed (see start_guess)
+let guess_from = null; // first square of a guess in progress
 
 document.addEventListener('DOMContentLoaded', async function () {
     // load extension configurations from localStorage
@@ -48,6 +50,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         pieces: JSON.parse(localStorage.getItem('pieces')) || 'wikipedia.svg',
         board: JSON.parse(localStorage.getItem('board')) || 'brown',
         coordinates: JSON.parse(localStorage.getItem('coordinates')) || false,
+        guess_mode: JSON.parse(localStorage.getItem('guess_mode')) || false,
     };
     track_active_tab();
     usage = loadUsage();
@@ -104,7 +107,7 @@ document.addEventListener('DOMContentLoaded', async function () {
 
     // listen to messages from content-script
     chrome.runtime.onMessage.addListener(function (response, sender) {
-        if (sender.tab?.id != null) tracked_tab_id = sender.tab.id;
+        if (sender.tab?.id != null && sender.tab.active) tracked_tab_id = sender.tab.id;
         if (response.fenresponse && response.dom !== 'no') {
             if (board.orientation() !== response.orient) {
                 board.orientation(response.orient);
@@ -159,6 +162,10 @@ document.addEventListener('DOMContentLoaded', async function () {
         // Dismissed for this popup: a backend that is still down should not keep interrupting.
         alert_dismissed = true;
         document.getElementById('engine-alert').classList.add('hidden');
+    });
+    document.getElementById('board').addEventListener('click', on_board_click);
+    document.getElementById('guess-reveal').addEventListener('click', () => {
+        reveal_guess(last_eval.bestmove ? 'Answer shown.' : 'Engine is still calculating.');
     });
 
     // initialize materialize
@@ -428,7 +435,7 @@ function on_engine_response(message) {
         lineInfo[scoreType] = (turn === 'w' ? 1 : -1) * scoreNumber;
 
         const pvIdx = (lineInfo.multipv - 1) || 0;
-        last_eval.activeLines = Math.max(last_eval.activeLines, lineInfo.multipv);
+        last_eval.activeLines = Math.max(last_eval.activeLines, lineInfo.multipv || 1);
         if (pvIdx === 0) {
             // continuously show the best move for each depth
             if (last_eval.lines[0] != null) {
@@ -481,6 +488,15 @@ function on_new_pos(fen, startFen, moves) {
             draw_moves();
             request_console_log('Best Move: ' + last_eval.bestmove);
         }
+    }
+    if (config.guess_mode) {
+        if ((turn === 'w' ? 'white' : 'black') === board.orientation()) {
+            start_guess();
+        } else {
+            hide_guess();
+        }
+    } else {
+        hide_guess();
     }
     last_eval = {fen, activeLines: 0, lines: new Array(config.multiple_lines)}; // new evaluation
 }
@@ -573,12 +589,14 @@ function parse_position_from_response(txt) {
 }
 
 function update_evaluation(eval_string) {
+    if (guess_pending) return; // the analysis stays hidden until the guess is checked
     if (eval_string != null && config.computer_evaluation) {
         document.getElementById('evaluation').innerHTML = eval_string;
     }
 }
 
 function update_best_move(line1, line2) {
+    if (guess_pending) return; // the analysis stays hidden until the guess is checked
     if (line1 != null) {
         document.getElementById('chess_line_1').innerHTML = line1;
     }
@@ -620,7 +638,7 @@ function request_fen() {
 
 function request_automove(move) {
     const message = (config.puzzle_mode)
-        ? {automove: true, pv: last_eval.lines[0].pv.split(' ') || [move]}
+        ? {automove: true, pv: last_eval.lines[0]?.pv?.split(' ') || [move]}
         : {automove: true, move: move};
     send_to_content(message);
     record_usage('action');
@@ -751,6 +769,7 @@ function push_config() {
 }
 
 function draw_moves() {
+    if (guess_pending) return; // the analysis stays hidden until the guess is checked
     if (last_eval.lines[0] == null) return;
 
     function strokeFunc(line) {
@@ -806,6 +825,7 @@ function draw_moves() {
 }
 
 function draw_threat() {
+    if (guess_pending) return; // the analysis stays hidden until the guess is checked
     if (last_eval.threat) {
         draw_move(last_eval.threat, '#bf0000', document.getElementById('response-annotations'));
     }
@@ -873,7 +893,7 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
                         <path d='M1,5.75 L3,7 L1,8.25' fill='${color}' />
                     </marker>
                 </defs>
-                <line x1='${ax0}' y1='${ay0}' x2='${ax1}' y2='${ay1}' stroke='${color}' fill=${color}' opacity='0.4'
+                <line x1='${ax0}' y1='${ay0}' x2='${ax1}' y2='${ay1}' stroke='${color}' fill='${color}' opacity='0.4'
                     stroke-width='${stroke_width}' marker-end='url(#arrow-${marker_id})'/>
             </svg>
         `;
@@ -913,6 +933,94 @@ function clear_annotations() {
     while (response_annotation.childElementCount) {
         response_annotation.lastElementChild.remove();
     }
+}
+
+// Guess mode (#6): the engine's answer stays hidden until the move is guessed, so reading the
+// analysis is a check on your own choice instead of the first thing seen. Guessing is by
+// clicking two squares on Mephisto's board, which also works for players who cannot drag on
+// the site's board. Only the side to move can guess, so opponent turns stay passive.
+function set_guess_status(text) {
+    document.getElementById('guess-status').textContent = text;
+}
+
+function start_guess() {
+    guess_pending = true;
+    guess_from = null;
+    document.getElementById('guess').classList.remove('hidden');
+    document.getElementById('guess-reveal').hidden = false;
+    set_guess_status('Your move? Click a piece, then its target.');
+    clear_annotations();
+    // Cleared directly: the guarded renderers ignore writes while a guess is pending.
+    document.getElementById('evaluation').textContent = '';
+    document.getElementById('chess_line_1').textContent = '';
+    document.getElementById('chess_line_2').textContent = '';
+    document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
+}
+
+function hide_guess() {
+    guess_pending = false;
+    guess_from = null;
+    document.getElementById('guess').classList.add('hidden');
+    document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
+}
+
+function on_board_click(event) {
+    if (!config.guess_mode || !guess_pending) return;
+    const square_element = event.target.closest('[data-square]');
+    const square = square_element?.dataset.square;
+    if (!square) return;
+    const side = (turn === 'w') ? 'w' : 'b';
+    if (guess_from == null) {
+        const piece = board.position()[square];
+        if (!piece || piece[0] !== side) return; // only a piece of the side to move can be guessed
+        guess_from = square;
+        square_element.classList.add('guess-selected');
+        set_guess_status(`From ${square}. Now click the target square.`);
+        return;
+    }
+    const from = guess_from;
+    guess_from = null;
+    document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
+    if (square === from) {
+        set_guess_status('Your move? Click a piece, then its target.');
+        return;
+    }
+    const guess = legal_guess(from, square);
+    if (!guess) {
+        set_guess_status(`${from}${square} is not legal here. Click a piece, then its target.`);
+        return;
+    }
+    const best = last_eval.lines[0]?.move || last_eval.bestmove;
+    reveal_guess(!best ? `${guess} guessed - the engine is still calculating.`
+        : (guess === best ? `Correct: ${guess} is the engine's move.`
+            : `${guess} is not the engine's move.`));
+}
+
+// The engine's own PV is the reference: a legal guess that matches it counts as correct.
+function legal_guess(from, to) {
+    if (!last_eval.fen) return null;
+    const moves = new Chess(config.variant, last_eval.fen).moves({verbose: true});
+    const matches = moves.filter(move => move.from === from && move.to === to);
+    // ponytail: a promotion always counts as queen; asking which piece would complicate the click flow.
+    const match = matches.find(move => move.promotion === 'q') || matches[0];
+    return match ? from + to + (match.promotion || '') : null;
+}
+
+function reveal_guess(message) {
+    guess_pending = false;
+    guess_from = null;
+    document.getElementById('guess-reveal').hidden = true;
+    document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
+    set_guess_status(message);
+    // Replay the evaluation that was suppressed while the analysis was hidden.
+    const best = last_eval.lines[0]?.move || last_eval.bestmove;
+    if (best) {
+        on_engine_best_move(best, last_eval.threat);
+    } else if (last_eval.lines[0]) {
+        on_engine_evaluation(last_eval);
+    }
+    if (last_eval.lines[0]) draw_moves();
+    if (config.threat_analysis) draw_threat();
 }
 
 function toggle_calculating(on) {

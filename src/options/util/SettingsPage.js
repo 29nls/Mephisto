@@ -34,17 +34,21 @@ export class SettingsPage {
         this.formElements.forEach(formElement => {
             const localStorageVal = localStorage.getItem(formElement.name);
             if (localStorageVal) {
-                formElement.setValue(JSON.parse(localStorageVal));
-            } else {
-                formElement.setValue(formElement.default);
+                try {
+                    formElement.setValue(JSON.parse(localStorageVal));
+                    return;
+                } catch (error) {
+                    // A damaged stored value must not take the whole settings page down.
+                }
             }
+            formElement.setValue(formElement.default);
         });
     }
 
     pushConfigValues() {
         this.formElements.forEach(formElement => {
             const formValue = (formElement.valueType === 'string')
-                ? `"${formElement.getValue()}"`
+                ? JSON.stringify(formElement.getValue())
                 : formElement.getValue();
             localStorage.setItem(formElement.name, formValue);
         });
@@ -55,7 +59,7 @@ export class SettingsPage {
         const formElement = new FormElement(name, description, type, defaultValue);
         formElement.registerChangeListener(() => {
             const formValue = (formElement.valueType === 'string')
-                ? `"${formElement.getValue()}"`
+                ? JSON.stringify(formElement.getValue())
                 : formElement.getValue();
             localStorage.setItem(formElement.name, formValue);
         });

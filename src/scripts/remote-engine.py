@@ -10,6 +10,7 @@
 #                    what the extension turns into its settings sliders
 
 import argparse
+import math
 import chess.engine
 import chess.variant
 from chess.engine import MANAGED_OPTIONS
@@ -72,6 +73,12 @@ def format_line(line):
 
 def format_lines(lines):
     lines = list(map(lambda line: format_line(line), lines))
+    if not lines:
+        return {
+            'bestmove': '(none)',
+            'threat': '(none)',
+            'lines': [],
+        }
     if 'pv' in lines[0]:
         pv0 = lines[0].get('pv')
         return {
@@ -126,25 +133,36 @@ def analyse():
         request_id = request_counter
 
     with engine_lock:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {'error': 'A JSON object body is required'}, 400
         if 'fen' not in data:
             return {'error': "Parameter 'fen' is required"}, 400
         elif 'time' not in data:
             return {'error': "Parameter 'time' is required"}, 400
 
-        variant = engine_options.get('UCI_Variant')
-        if variant is None:
-            board = chess.Board(data.get('fen'))
-        elif variant == 'fischerandom':
-            board = chess.Board(data.get('fen'), chess960=True)
-        else:
-            VariantBoard = chess.variant.find_variant(variant)
-            board = VariantBoard(data.get('fen'))
+        time_ms = data.get('time')
+        if isinstance(time_ms, bool) or not isinstance(time_ms, (int, float)) or not math.isfinite(time_ms) or time_ms < 0:
+            return {'error': "Parameter 'time' must be a non-negative number of milliseconds"}, 400
 
-        if data.get('moves'):
-            for move in data.get('moves').split():
-                board.push(chess.Move.from_uci(move))
-        time_limit = chess.engine.Limit(time=data.get('time') / 1000)
+        try:
+            variant = engine_options.get('UCI_Variant')
+            if variant is None:
+                board = chess.Board(data.get('fen'))
+            elif variant == 'fischerandom':
+                board = chess.Board(data.get('fen'), chess960=True)
+            else:
+                VariantBoard = chess.variant.find_variant(variant)
+                if VariantBoard is None:
+                    return {'error': f"Unknown UCI_Variant '{variant}'"}, 400
+                board = VariantBoard(data.get('fen'))
+
+            if data.get('moves'):
+                for move in data.get('moves').split():
+                    board.push(chess.Move.from_uci(move))
+        except (ValueError, TypeError, AttributeError) as e:
+            return {'error': f"Invalid position: {e}"}, 400
+        time_limit = chess.engine.Limit(time=time_ms / 1000)
         multipv = engine_options.get('MultiPV') if 'MultiPV' in engine_options else 1
 
         with engine.analysis(board, time_limit, multipv=multipv) as analysis:
@@ -158,7 +176,9 @@ def analyse():
 @app.route('/configure', methods=['POST'])
 def configure():
     with engine_lock:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {'error': 'A JSON object body is required'}, 400
         for (key, value) in data.items():
             engine_options[key] = value
             if not key.lower() in MANAGED_OPTIONS:
@@ -183,7 +203,9 @@ def config():
 if __name__ == '__main__':
     engine = chess.engine.SimpleEngine.popen_uci(args.executable)
     for option in args.options or []:
-        key, value = option.split(':')
+        if ':' not in option:
+            parser.error(f"Invalid option '{option}': expected KEY:VALUE")
+        key, value = option.split(':', 1)
         engine_options[key] = value
         if not key.lower() in MANAGED_OPTIONS:
             engine.configure({key: value})

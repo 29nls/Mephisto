@@ -39,7 +39,7 @@ chrome.runtime.onMessage.addListener(response => {
         if (!config) return;
         const res = tryScrapePosition();
         const orient = getOrientation();
-        chrome.runtime.sendMessage({ dom: res, orient: orient, fenresponse: true });
+        chrome.runtime.sendMessage({ dom: res, orient: orient, fenresponse: true })?.catch?.(() => {});
     } else if (response.automove) {
         toggleMoving();
         if (config.puzzle_mode) {
@@ -77,7 +77,7 @@ function scrapePosition() {
         prefix += '***bt'
     }
 
-    let res;
+    let res = ''; // unset below would stringify into the first move of a non-960 variant
     if (config.variant === 'chess') {
         const moveContainer = getMoveContainer();
         if (moveContainer != null) {
@@ -195,7 +195,7 @@ function toggleMoving() {
 }
 
 function pullConfig() {
-    chrome.runtime.sendMessage({ pullConfig: true });
+    chrome.runtime.sendMessage({ pullConfig: true })?.catch?.(() => {});
 }
 
 // -------------------------------------------------------------------------------------------
@@ -488,7 +488,7 @@ function dispatchSimulateClick(x, y) {
         click: true,
         x: x,
         y: y
-    });
+    })?.catch?.(() => {});
 }
 
 function simulateClickSquare(bounds, range = 0.8) {
@@ -611,7 +611,7 @@ function send_next_puzzle_diagnosis(reason) {
             learnedSelectors: diagnosis.learnedSelectors,
             site: diagnosis.site,
         },
-    });
+    })?.catch?.(() => {});
 }
 
 function waitForNextPuzzleControl(timeout) {

@@ -1,4 +1,5 @@
 from random import random
+import math
 
 import pyautogui
 import argparse
@@ -6,12 +7,12 @@ from flask import Flask, request
 
 app = Flask(__name__)
 parser = argparse.ArgumentParser(description='A backend to perform simulated clicks for the Mephisto chrome extension.')
-parser.add_argument('--port', '-p', dest='port', action='store', default=8080,
+parser.add_argument('--port', '-p', dest='port', action='store', type=int, default=8080,
                     help='The port to run the server on. (default: 8080)')
-parser.add_argument('--drag-time', '-d', dest='drag_time', action='store', default=100,
-                    help='Time to drag a piece in ms. (default: 75) [with defaults: 75ms - 125ms]')
-parser.add_argument('--drag-var', '-v', dest='drag_variance', action='store', default=20,
-                    help='Variance for time to drag a piece in ms. (default: 50)')
+parser.add_argument('--drag-time', '-d', dest='drag_time', action='store', type=int, default=100,
+                    help='Time to drag a piece in ms. (default: 100) [with defaults: 100ms - 120ms]')
+parser.add_argument('--drag-var', '-v', dest='drag_variance', action='store', type=int, default=20,
+                    help='Variance for time to drag a piece in ms. (default: 20)')
 args = parser.parse_args()
 
 
@@ -28,17 +29,33 @@ def perform_move(x0, y0, x1, y1):
     perform_click(x1, y1)
 
 
+def valid_coords(data, keys):
+    if not isinstance(data, dict):
+        return None
+    coords = []
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        coords.append(value)
+    return coords
+
+
 @app.route('/performClick', methods=['POST'])
 def perform_click_api():
-    data = request.get_json()
-    perform_click(data.get('x'), data.get('y'))
+    coords = valid_coords(request.get_json(silent=True), ('x', 'y'))
+    if coords is None:
+        return 'Coordinates x and y must be finite numbers', 400
+    perform_click(*coords)
     return 'OK'
 
 
 @app.route('/performMove', methods=['POST'])
 def perform_move_api():
-    data = request.get_json()
-    perform_move(data.get('x0'), data.get('y0'), data.get('x1'), data.get('y1'))
+    coords = valid_coords(request.get_json(silent=True), ('x0', 'y0', 'x1', 'y1'))
+    if coords is None:
+        return 'Coordinates x0, y0, x1 and y1 must be finite numbers', 400
+    perform_move(*coords)
     return 'OK'
 
 

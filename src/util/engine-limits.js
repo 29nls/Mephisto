@@ -84,7 +84,8 @@ export function parseUciOptions(lines) {
 
 function readCache() {
     try {
-        return JSON.parse(localStorage.getItem(ENGINE_OPTIONS_CACHE_KEY) || '{}') || {};
+        const parsed = JSON.parse(localStorage.getItem(ENGINE_OPTIONS_CACHE_KEY) || '{}');
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
     } catch (error) {
         return {};
     }
@@ -148,7 +149,8 @@ export async function discoverRemoteEngineOptions(url = REMOTE_ENGINE_URL, timeo
                 reason: `The backend answered HTTP ${response.status} for /options.`,
             };
         }
-        const {options} = await response.json().catch(() => ({}));
+        const data = await response.json().catch(() => null);
+        const options = data?.options;
         if (!options?.length) {
             return {reachable: true, optionsKnown: false, hadCache, reason: 'The backend reported no options.'};
         }
@@ -208,5 +210,5 @@ export function clampOptionValue(engine, key, value) {
     if (option === null) return null;
     const number = Math.round(Number(value));
     if (!Number.isFinite(number)) return option.max;
-    return Math.max(1, Math.min(number, option.max));
+    return Math.max(option.min, Math.min(number, option.max));
 }
