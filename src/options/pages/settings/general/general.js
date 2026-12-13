@@ -184,6 +184,13 @@ class GeneralSettings extends SettingsPage {
             refresh_remote_options();
         })
         this.renderUsageGate();
+        // Registered once here, not in renderUsageGate: that method re-runs on every
+        // clear, and re-adding listeners each time would stack duplicate handlers.
+        document.getElementById('usage-export').addEventListener('click', () => this.exportUsage());
+        document.getElementById('usage-clear').addEventListener('click', () => {
+            clearUsage();
+            this.renderUsageGate();
+        });
     }
 
     // The usage gate is local heuristics, so the whole section stays visible: what each signal
@@ -201,11 +208,6 @@ class GeneralSettings extends SettingsPage {
             row.textContent = `${signal.points}/${signal.max} - ${signal.label}: ${signal.value} (target ${signal.target})`;
             return row;
         }));
-        document.getElementById('usage-export').addEventListener('click', () => this.exportUsage());
-        document.getElementById('usage-clear').addEventListener('click', () => {
-            clearUsage();
-            this.renderUsageGate();
-        });
     }
 
     exportUsage() {

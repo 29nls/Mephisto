@@ -372,7 +372,7 @@ function getPromotionSelection(promotion) {
         const promotionModal = document.querySelector('#promotion-choice');
         if (promotionModal) promotions = promotionModal.children;
     } else if (site === 'blitztactics') {
-        promotions = document.querySelector('.pieces').children;
+        promotions = document.querySelector('.pieces')?.children;
     }
 
     const promoteMap = (site === 'chesscom')
@@ -398,9 +398,17 @@ function isAnimating() {
 
 function loadStartPosCache() {
     const cache = new LRU(10);
-    const entries = JSON.parse(localStorage.getItem(LOCAL_CACHE)) || [];
+    let entries = [];
+    try {
+        const parsed = JSON.parse(localStorage.getItem(LOCAL_CACHE));
+        if (Array.isArray(parsed)) entries = parsed;
+    } catch (e) {
+        // A damaged cache must not take start-position detection down with it.
+    }
     for (const entry of entries.reverse()) {
-        cache.set(entry.key, entry.value);
+        if (entry && typeof entry.key === 'string') {
+            cache.set(entry.key, entry.value);
+        }
     }
     return cache;
 }
@@ -425,9 +433,9 @@ function determineStartPosition() {
     // scrape the position when the board and pieces are present
     let retryCount = 0;
     const intervalId = setInterval(() => {
-        if (getBoard() && getPieces()?.length) { // board and pieces are present?
+        if (getBoard() && getPieces()?.length && onPositionLoad()) { // board present and position read?
             clearInterval(intervalId);
-            onPositionLoad();
+            return;
         }
         if (++retryCount >= 10) { // give up after 1s
             console.error('Unable to determine starting position (timeout after 1s)');
@@ -440,7 +448,12 @@ function determineStartPosition() {
 function onPositionLoad() {
     // cache position, if it's a non-standard starting position
     if (!getMoveRecords()?.length) { // is stating position?
-        const position = scrapePositionPuz();
+        let position;
+        try {
+            position = scrapePositionPuz();
+        } catch (e) {
+            return false; // board still animating etc.: let the caller retry
+        }
         if (position !== DEFAULT_POSITION) { // is non-standard?
             writeStartPos(location.href, {
                 position: position,
@@ -448,6 +461,7 @@ function onPositionLoad() {
             })
         }
     }
+    return true;
 }
 
 // -------------------------------------------------------------------------------------------

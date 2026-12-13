@@ -1,6 +1,16 @@
 import {Chess} from '../../lib/chess.js';
 import {REMOTE_ENGINE_URL, clampOptionValue, discoverRemoteEngineOptions, parseUciOptions, rememberEngineOptions, supportsHash, supportsThreading, supportsMultiPv} from '../util/engine-limits.js';
-import {addVisibleMs, loadUsage, recordEvent, saveUsage, scoreUsage} from '../util/usage-gate.js';
+import {USAGE_KEY, addVisibleMs, loadUsage, recordEvent, saveUsage, scoreUsage} from '../util/usage-gate.js';
+
+// A cleared numeric field is stored as '', and JSON.parse('') throws: one such value must
+// fall back to the default below instead of taking the whole panel down at startup.
+function storedConfig(key) {
+    try {
+        return JSON.parse(localStorage.getItem(key));
+    } catch {
+        return null;
+    }
+}
 
 let engine;
 let board;
@@ -21,36 +31,40 @@ let guess_from = null; // first square of a guess in progress
 
 document.addEventListener('DOMContentLoaded', async function () {
     // load extension configurations from localStorage
-    const computeTime = JSON.parse(localStorage.getItem('compute_time'));
-    const fenRefresh = JSON.parse(localStorage.getItem('fen_refresh'));
-    const thinkTime = JSON.parse(localStorage.getItem('think_time'));
-    const thinkVariance = JSON.parse(localStorage.getItem('think_variance'));
-    const moveTime = JSON.parse(localStorage.getItem('move_time'));
-    const moveVariance = JSON.parse(localStorage.getItem('move_variance'));
+    const computeTime = storedConfig('compute_time');
+    const fenRefresh = storedConfig('fen_refresh');
+    const thinkTime = storedConfig('think_time');
+    const thinkVariance = storedConfig('think_variance');
+    const moveTime = storedConfig('move_time');
+    const moveVariance = storedConfig('move_variance');
     config = {
         // general settings
-        engine: JSON.parse(localStorage.getItem('engine')) || 'stockfish-16-nnue-7',
-        variant: JSON.parse(localStorage.getItem('variant')) || 'chess',
-        compute_time: (computeTime != null) ? computeTime : 3000,
-        fen_refresh: (fenRefresh != null) ? fenRefresh : 100,
-        multiple_lines: JSON.parse(localStorage.getItem('multiple_lines')) || 1,
-        threads: JSON.parse(localStorage.getItem('threads')) || navigator.hardwareConcurrency - 1,
-        memory: JSON.parse(localStorage.getItem('memory')) || 32,
+        engine: storedConfig('engine') || 'stockfish-16-nnue-7',
+        variant: storedConfig('variant') || 'chess',
+        // 0 (a cleared-then-zeroed field) would busy-poll the content script and stall
+        // its response waits forever, so non-positive values fall back to the defaults.
+        compute_time: (computeTime > 0) ? computeTime : 3000,
+        fen_refresh: (fenRefresh > 0) ? fenRefresh : 100,
+        multiple_lines: storedConfig('multiple_lines') || 1,
+        threads: storedConfig('threads') || Math.max(1, (navigator.hardwareConcurrency || 2) - 1),
+        memory: storedConfig('memory') || 32,
         think_time: (thinkTime != null) ? thinkTime : 1000,
         think_variance: (thinkVariance != null) ? thinkVariance : 500,
         move_time: (moveTime != null) ? moveTime : 500,
         move_variance: (moveVariance != null) ? moveVariance : 250,
-        computer_evaluation: JSON.parse(localStorage.getItem('computer_evaluation')) || false,
-        threat_analysis: JSON.parse(localStorage.getItem('threat_analysis')) || false,
-        simon_says_mode: JSON.parse(localStorage.getItem('simon_says_mode')) || false,
-        autoplay: JSON.parse(localStorage.getItem('autoplay')) || false,
-        puzzle_mode: JSON.parse(localStorage.getItem('puzzle_mode')) || false,
-        python_autoplay_backend: JSON.parse(localStorage.getItem('python_autoplay_backend')) || false,
+        // These two default on in the settings page (see general.js): the panel must agree,
+        // or the toggles show On while this session silently has them off.
+        computer_evaluation: storedConfig('computer_evaluation') ?? true,
+        threat_analysis: storedConfig('threat_analysis') ?? true,
+        simon_says_mode: storedConfig('simon_says_mode') || false,
+        autoplay: storedConfig('autoplay') || false,
+        puzzle_mode: storedConfig('puzzle_mode') || false,
+        python_autoplay_backend: storedConfig('python_autoplay_backend') || false,
         // appearance settings
-        pieces: JSON.parse(localStorage.getItem('pieces')) || 'wikipedia.svg',
-        board: JSON.parse(localStorage.getItem('board')) || 'brown',
-        coordinates: JSON.parse(localStorage.getItem('coordinates')) || false,
-        guess_mode: JSON.parse(localStorage.getItem('guess_mode')) || false,
+        pieces: storedConfig('pieces') || 'wikipedia.svg',
+        board: storedConfig('board') || 'brown',
+        coordinates: storedConfig('coordinates') || false,
+        guess_mode: storedConfig('guess_mode') || false,
     };
     track_active_tab();
     usage = loadUsage();
@@ -74,8 +88,18 @@ document.addEventListener('DOMContentLoaded', async function () {
     });
     window.addEventListener('pagehide', flush_visible_time);
     setInterval(flush_visible_time, 30000);
+    // Clearing the usage gate in Settings removes the key; without this the panel's
+    // in-memory copy is written straight back by the next flush/save and the clear is undone.
+    window.addEventListener('storage', (event) => {
+        if (event.key === USAGE_KEY && event.newValue == null) {
+            usage = loadUsage();
+            if (visible_since != null) visible_since = Date.now();
+        }
+    });
     chrome.tabs.onActivated.addListener(({tabId, windowId}) => {
-        if (windowId === tracked_window_id) { tracked_tab_id = tabId; request_fen(); }
+        // tracked_window_id is still null until getCurrent answers; adopt that first window
+        // instead of dropping every activation that beats it.
+        if (tracked_window_id == null || windowId === tracked_window_id) { tracked_tab_id = tabId; request_fen(); }
     });
     chrome.tabs.onRemoved.addListener(tabId => { if (tabId === tracked_tab_id) tracked_tab_id = null; });
     push_config();
@@ -102,28 +126,40 @@ document.addEventListener('DOMContentLoaded', async function () {
     // init fen LRU cache
     fen_cache = new LRU(100);
 
-    // init engine webworker
-    await initialize_engine();
+    // init engine webworker. A rejected boot (unknown engine name in storage, worker 404,
+    // remote backend down) must not skip the message listener below: that would leave a
+    // live-looking panel that never analyses anything and never answers pullConfig.
+    try {
+        await initialize_engine();
+    } catch (error) {
+        console.error('Engine failed to start:', error);
+        engine = null;
+    }
 
-    // listen to messages from content-script
+    // listen to messages from content-script. Registered before any engine restart could
+    // await in here, and never allowed to throw: an exception in this handler is only
+    // logged by Chrome and the message is lost.
     chrome.runtime.onMessage.addListener(function (response, sender) {
-        if (sender.tab?.id != null && sender.tab.active) tracked_tab_id = sender.tab.id;
-        if (response.fenresponse && response.dom !== 'no') {
-            if (board.orientation() !== response.orient) {
-                board.orientation(response.orient);
-            }
+        try {
+            if (!response || typeof response !== 'object') return;
+            if (sender?.tab?.id != null && sender.tab.active) tracked_tab_id = sender.tab.id;
+            if (response.fenresponse && response.dom !== 'no') {
+                if (board.orientation() !== response.orient) {
+                    board.orientation(response.orient);
+                }
                 sync_overlay_size();
-            const {fen, startFen, moves} = parse_position_from_response(response.dom);
-            if (last_eval.fen !== fen) {
+                const {fen, startFen, moves} = parse_position_from_response(response.dom);
                 on_new_pos(fen, startFen, moves);
+            } else if (response.pullConfig) {
+                push_config();
+            } else if (response.nextPuzzleDiagnosis) {
+                render_next_puzzle_diagnosis(response.nextPuzzleDiagnosis);
+            } else if (response.click) {
+                console.log(response);
+                dispatch_click_event(response.x, response.y);
             }
-        } else if (response.pullConfig) {
-            push_config();
-        } else if (response.nextPuzzleDiagnosis) {
-            render_next_puzzle_diagnosis(response.nextPuzzleDiagnosis);
-        } else if (response.click) {
-            console.log(response);
-            dispatch_click_event(response.x, response.y);
+        } catch (error) {
+            console.error('Failed to handle message:', error);
         }
     });
 
@@ -146,8 +182,8 @@ document.addEventListener('DOMContentLoaded', async function () {
             'horde': 'horde',
             'racingkings': 'racingKings',
         }
-        const variant = variantNameMap[config.variant];
-        window.open(`https://lichess.org/analysis/${variant}?fen=${last_eval.fen}`, '_blank');
+        const variant = variantNameMap[config.variant] || 'standard';
+        window.open(`https://lichess.org/analysis/${variant}?fen=${encodeURIComponent(last_eval.fen)}`, '_blank');
     });
     document.getElementById('config').addEventListener('click', () => {
         window.open('/src/options/options.html', '_blank');
@@ -181,6 +217,12 @@ async function initialize_engine() {
         'stockfish-6': 'stockfish-6/stockfish.js',
         'lc0': 'lc0/lc0.js',
         'fairy-stockfish-14-nnue': 'fairy-stockfish-14/fsf14.js',
+    }
+    // An engine name in storage that this build does not ship (stale setting after an update)
+    // would otherwise build the bogus path `/lib/engine/undefined`; fall back to the default.
+    if (!engineMap[config.engine] && config.engine !== 'remote') {
+        console.error(`Unknown engine "${config.engine}"; falling back to stockfish-16-nnue-7`);
+        config.engine = 'stockfish-16-nnue-7';
     }
     const enginePath = `/lib/engine/${engineMap[config.engine]}`;
     const engineBasePath = enginePath.substring(0, enginePath.lastIndexOf('/'));
@@ -275,6 +317,7 @@ async function initialize_engine() {
 }
 
 function send_engine_uci(message) {
+    if (!engine) return; // boot failed; the panel stays alive and inert instead of throwing per poll
     if (config.engine === 'lc0') {
         engine.postMessage(message, '*');
     } else if (engine instanceof Worker) {
@@ -294,8 +337,10 @@ function on_engine_best_move(best, threat, isTerminal=false) {
     const toplay = (turn === 'w') ? 'White' : 'Black';
     const next = (turn === 'w') ? 'Black' : 'White';
     if (best === '(none)') {
-        const pvLine = last_eval.lines[0] || '';
-        if ('mate' in pvLine) {
+        const pvLine = last_eval.lines[0];
+        // pvLine is a line object (or absent), never a string: `'mate' in ''` throws, and
+        // with no line at all there is no mate evidence, so this is stalemate/draw.
+        if (pvLine && typeof pvLine === 'object' && 'mate' in pvLine) {
             update_evaluation('Checkmate!');
             if (config.variant === 'antichess') {
                 update_best_move(`${toplay} Wins`, '');
@@ -375,7 +420,7 @@ function on_engine_best_move(best, threat, isTerminal=false) {
 }
 
 function on_engine_evaluation(info) {
-    if (!info.lines[0]) return;
+    if (!info.lines?.[0]) return;
 
     if ('mate' in info.lines[0]) {
         update_evaluation(`Checkmate in ${info.lines[0].mate}`);
@@ -387,8 +432,11 @@ function on_engine_evaluation(info) {
 function on_engine_response(message) {
     console.log('on_engine_response', message);
     if (config.engine === 'remote') {
+        if (!message || typeof message !== 'object') return;
         last_eval = Object.assign(last_eval, message);
         on_engine_evaluation(last_eval);
+        // A backend reply without a bestmove has nothing to play or draw.
+        if (last_eval.bestmove == null) return;
         on_engine_best_move(last_eval.bestmove, last_eval.threat, true);
         return;
     }
@@ -430,6 +478,7 @@ function on_engine_response(message) {
             }
         }
 
+        if (!lineInfo.rawScore) return; // an info line with no score token: nothing to show yet
         const scoreNumber = Number(lineInfo.rawScore.substring(lineInfo.rawScore.indexOf(' ') + 1));
         const scoreType = lineInfo.rawScore.includes('cp') ? 'score' : 'mate';
         lineInfo[scoreType] = (turn === 'w' ? 1 : -1) * scoreNumber;
@@ -438,11 +487,11 @@ function on_engine_response(message) {
         last_eval.activeLines = Math.max(last_eval.activeLines, lineInfo.multipv || 1);
         if (pvIdx === 0) {
             // continuously show the best move for each depth
-            if (last_eval.lines[0] != null) {
+            if (last_eval.lines[0]?.pv) {
                 const arr = last_eval.lines[0].pv.split(' ');
                 const best = arr[0];
                 const threat = arr[1];
-                on_engine_best_move(best, threat);
+                if (best) on_engine_best_move(best, threat);
             }
             // reset lines
             last_eval.lines = new Array(config.multiple_lines);
@@ -462,6 +511,11 @@ function on_engine_response(message) {
 }
 
 function on_new_pos(fen, startFen, moves) {
+    // The terminal position is re-scraped every fen_refresh poll; only a genuinely new
+    // position starts fresh work. A guess reveal needs no re-trigger from here: it replays
+    // a finished evaluation itself (see reveal_guess), and while the engine is still
+    // calculating, its callbacks render as soon as guess_pending clears.
+    if (fen === last_eval.fen) return;
     console.log("on_new_pos", fen, startFen, moves);
     record_usage('analysis');
     toggle_calculating(true);
@@ -520,11 +574,21 @@ function parse_position_from_response(txt) {
         let record;
         const lastMoveRegex = /([\w-+=#]+[*]+)$/;
         const indirectKey = directKey.replace(lastMoveRegex, '');
+        // Sites write castling with digit zero ("0-0"); chess.js only accepts letter O.
+        const cleanSan = san => san.replace(/^0-0-0/, 'O-O-O').replace(/^0-0/, 'O-O');
         const indirectHit = fen_cache.get(indirectKey);
         if (indirectHit) { // append newest move
             console.log('INDIRECT');
             const chess = new Chess(config.variant, indirectHit.fen);
-            const moveReceipt = chess.move(txt.match(lastMoveRegex)[0].split('*****')[0]);
+            let moveReceipt;
+            try {
+                moveReceipt = chess.move(cleanSan(txt.match(lastMoveRegex)[0].split('*****')[0]));
+            } catch (error) {
+                // An unparseable token must not abort the whole poll: keep the last good position.
+                console.error('Ignoring unparseable move:', error.message);
+                turn = chess.turn();
+                return indirectHit;
+            }
             turn = chess.turn();
             record = {fen: chess.fen(), startFen: indirectHit.startFen, moves: indirectHit.moves + ' ' + moveReceipt.lan}
         } else { // perform all moves
@@ -533,8 +597,13 @@ function parse_position_from_response(txt) {
             const sans = txt.split('*****').slice(0, -1);
             let moves = '';
             for (const san of sans) {
-                const moveReceipt = chess.move(san);
-                moves += moveReceipt.lan + ' ';
+                try {
+                    const moveReceipt = chess.move(cleanSan(san));
+                    moves += moveReceipt.lan + ' ';
+                } catch (error) {
+                    console.error('Ignoring unparseable move:', san, error.message);
+                    break; // positions past the bad token cannot be trusted
+                }
             }
             turn = chess.turn();
             record = {fen: chess.fen(), startFen: chess.startFen(), moves: moves.trim()};
@@ -558,7 +627,17 @@ function parse_position_from_response(txt) {
         const [playerTurn, ...pieces] = txt.split('*****').slice(0, -1);
         for (const piece of pieces) {
             const attributes = piece.split('-');
-            chess.put({type: attributes[1], color: attributes[0]}, attributes[2]);
+            // The content script already converts every site to algebraic (Chess.com's
+            // square-XY: X=file 1-8, Y=rank 1-8 bottom-up, passed through as the rank digit
+            // in content-script.js). A numeric square here therefore keeps its second digit
+            // as the rank verbatim — flipping it (9 - rank) would put e2's piece on e7.
+            const square = /^[a-h][1-8]$/.test(attributes[2] || '')
+                ? attributes[2]
+                : /^[1-8][1-8]$/.test(attributes[2] || '')
+                    ? `${'abcdefgh'[+attributes[2][0] - 1]}${attributes[2][1]}`
+                    : '';
+            if (!/^[a-h][1-8]$/.test(square)) continue;
+            chess.put({type: attributes[1], color: attributes[0]}, square);
         }
         chess.setTurn(playerTurn);
         turn = chess.turn();
@@ -651,7 +730,10 @@ function show_engine_alert(headline, detail, severity = 'error') {
     const alert = document.getElementById('engine-alert');
     if (!alert.classList.contains('hidden')) return; // one problem at a time; the first is the real one
     alert.classList.toggle('warning', severity === 'warning');
-    document.getElementById('engine-alert-message').innerHTML = `<b>${headline}</b><br>${detail}`;
+    // headline/detail carry backend error text: render as text, never markup in the panel.
+    const bold = document.createElement('b');
+    bold.textContent = headline;
+    document.getElementById('engine-alert-message').replaceChildren(bold, document.createElement('br'), document.createTextNode(detail));
     alert.classList.remove('hidden');
 }
 
@@ -685,8 +767,11 @@ function report_remote_request_failure(request_name, error) {
 // per selector: a wrong entry can otherwise only be dropped by another click failing on it.
 function render_next_puzzle_diagnosis(diagnosis) {
     // The details are long and belong somewhere they can be copied from.
-    console.log(diagnosis.report.join('\n'));
-    update_best_move(diagnosis.summary, 'Full report is in the page console.');
+    console.log((Array.isArray(diagnosis.report) ? diagnosis.report : []).join('\n'));
+    // The summary is built from selector text taken from the page itself, and
+    // update_best_move renders it as HTML, so it must arrive escaped, never as markup.
+    const summary = String(diagnosis.summary ?? '').replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+    update_best_move(summary, 'Full report is in the page console.');
     render_learned_selectors(diagnosis);
 }
 
@@ -827,11 +912,12 @@ function draw_moves() {
 function draw_threat() {
     if (guess_pending) return; // the analysis stays hidden until the guess is checked
     if (last_eval.threat) {
-        draw_move(last_eval.threat, '#bf0000', document.getElementById('response-annotations'));
+        // The threat is the opponent's reply, so its promotion/drop glyph is theirs, not `turn`'s.
+        draw_move(last_eval.threat, '#bf0000', document.getElementById('response-annotations'), 0.225, (turn === 'w' ? 'b' : 'w'));
     }
 }
 
-function draw_move(move, color, overlay, stroke_width = 0.225) {
+function draw_move(move, color, overlay, stroke_width = 0.225, mover = turn) {
     if (!move || move === '(none)') {
         overlay.lastElementChild?.remove();
         return; // hide overlay on win/loss
@@ -861,7 +947,7 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
         const stroke_diff = (MAX_STROKE - stroke_width) / 10;
         console.log("STROKE_DIFF:", MAX_STROKE, "-", stroke_width, "=", stroke_diff);
 
-        const pieceIdentifier = turn + move[0];
+        const pieceIdentifier = mover + move[0].toUpperCase();
         const [pieceSet, ext] = config.pieces.split('.');
         const piecePath = `/res/chesspieces/${pieceSet}/${pieceIdentifier}.${ext}`
         overlay.innerHTML += `
@@ -880,6 +966,7 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
         const dx = x1 - x0;
         const dy = y1 - y0;
         const d = Math.sqrt(dx * dx + dy * dy);
+        if (d === 0) return; // degenerate move (from === to): no direction to draw along
         const ax0 = x0 + 0.1 * ((x1 - x0) / d);
         const ay0 = y0 + 0.1 * (dy / d);
         const ax1 = x1 - 0.4 * ((x1 - x0) / d);
@@ -899,7 +986,9 @@ function draw_move(move, color, overlay, stroke_width = 0.225) {
         `;
 
         if (move.length === 5) {
-            const pieceIdentifier = turn + move[4];
+            // Piece files are named with an uppercase letter (wQ.svg); UCI writes the
+            // promotion piece lowercase (e7e8q), which would 404 as wq.svg.
+            const pieceIdentifier = mover + move[4].toUpperCase();
             const [pieceSet, ext] = config.pieces.split('.');
             const piecePath = `/res/chesspieces/${pieceSet}/${pieceIdentifier}.${ext}`;
             overlay.innerHTML += `
