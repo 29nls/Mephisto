@@ -11,12 +11,21 @@ const DEFAULT_POSITION = 'w*****b-r-a8*****b-n-b8*****b-b-c8*****b-q-d8*****b-k-
     'w-p-a2*****w-p-b2*****w-p-c2*****w-p-d2*****w-p-e2*****w-p-f2*****w-p-g2*****w-p-h2*****w-r-a1*****' +
     'w-n-b1*****w-b-c1*****w-q-d1*****w-k-e1*****w-b-f1*****w-n-g1*****w-r-h1*****';
 
-window.onload = () => {
+function initialize() {
     console.log('Mephisto is listening!');
     site = detectSite(window.location.hostname);
     pullConfig();
     determineStartPosition();
-};
+}
+
+// The manifest sets no run_at, so this script can be injected at document_idle, i.e. after the
+// page's load event has already fired: assigning window.onload then would never run, leaving the
+// page without a site, a config or start-position detection until it is reloaded.
+if (document.readyState === 'complete') {
+    initialize();
+} else {
+    window.addEventListener('load', initialize, {once: true});
+}
 
 chrome.runtime.onMessage.addListener(response => {
     if (response.advance) { // a finished puzzle may still be inside its PV playback
@@ -44,10 +53,12 @@ chrome.runtime.onMessage.addListener(response => {
         toggleMoving();
         if (config.puzzle_mode) {
             console.log(response.pv);
-            simulatePvMoves(response.pv).finally(toggleMoving).then(advanceToNextPuzzle);
+            simulatePvMoves(response.pv).finally(toggleMoving).then(advanceToNextPuzzle)
+                .catch(error => console.error('Puzzle autoplay failed:', error));
         } else {
             console.log(response.move);
-            simulateMove(response.move).finally(toggleMoving);
+            simulateMove(response.move).finally(toggleMoving)
+                .catch(error => console.error('Autoplay move failed:', error));
         }
     } else if (response.pushConfig) {
         console.log(response.config);
@@ -66,7 +77,9 @@ function tryScrapePosition() {
 }
 
 function scrapePosition() {
-    if (!getBoard()) return;
+    // 'no' is the sentinel that tells the panel to skip this poll; undefined arrives there as a
+    // missing dom field and is parsed as a position, so a page without a board must say so.
+    if (!getBoard()) return 'no';
 
     let prefix = '';
     if (site === 'chesscom') {
@@ -113,7 +126,13 @@ function scrapePositionFen() {
     }
     if (site === 'chesscom') {
         for (const moveWrapper of getMoveRecords()) {
-            const move = moveWrapper.lastElementChild
+            // A .node record wraps the move element, which is then its last child. In the
+            // .move-text/.move-text-component layouts the record *is* the move element, and that
+            // last child can only be the figurine icon (read below, from that same element).
+            const lastChild = moveWrapper.lastElementChild;
+            const move = (lastChild && !lastChild.classList.contains('icon-font-chess'))
+                ? lastChild
+                : moveWrapper;
             if (move.lastElementChild?.classList.contains('icon-font-chess')) {
                 res += move.lastElementChild.getAttribute('data-figurine') + move.innerText + '*****';
             } else {
@@ -510,7 +529,9 @@ function simulateClickSquare(bounds, range = 0.8) {
     dispatchSimulateClick(x, y);
 }
 
-function simulateMove(move) {
+// async so a missing board (a page without one, or an SPA that is between games) rejects the
+// promise the callers attach toggleMoving() to, instead of throwing before they get one.
+async function simulateMove(move) {
     const boardBounds = getBoard().getBoundingClientRect();
     const orientation = getOrientation();
 
@@ -548,7 +569,7 @@ function simulateMove(move) {
     return performSimulatedMoveSequence();
 }
 
-function simulatePvMoves(pv) {
+async function simulatePvMoves(pv) {
     const boardBounds = getBoard().getBoundingClientRect();
 
     function deriveLastMove() {

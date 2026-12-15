@@ -1,9 +1,15 @@
 // ponytail: Firefox has no chrome.sidePanel; manifest sidebar_action opens the panel on action click there.
 chrome.sidePanel?.setPanelBehavior({openPanelOnActionClick: true})?.catch(() => {});
 
+// One click at a time: an attach that lands while the previous session is still attached or
+// still detaching fails with "Another debugger is already attached" and the click is dropped.
+// With no configured think/move delay the content-script dispatches clicks back to back.
+let click_queue = Promise.resolve();
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg?.from !== 'popup' || !msg.debuggerClick) return;
-    dispatch_debugger_click(msg.debuggerClick, sendResponse);
+    const click = click_queue.then(() => dispatch_debugger_click(msg.debuggerClick, sendResponse));
+    click_queue = click.catch(() => {}); // a failed click must not block the ones behind it
     return true; // async sendResponse
 });
 

@@ -71,8 +71,15 @@ def format_line(line):
         return formatted_line
 
 
+# The lines python-chess has actually filled in. Its multipv list starts as [{}] and only gains a
+# line in as the engine reports one, so an analysis stopped before its first complete info line
+# (a superseded request, a position with no legal moves, a zero time limit) has nothing to format.
+def usable_lines(lines):
+    return [line for line in lines if 'score' in line and (line.get('pv') or line.get('depth') == 0)]
+
+
 def format_lines(lines):
-    lines = list(map(lambda line: format_line(line), lines))
+    lines = list(map(lambda line: format_line(line), usable_lines(lines)))
     if not lines:
         return {
             'bestmove': '(none)',
@@ -141,6 +148,11 @@ def analyse():
         elif 'time' not in data:
             return {'error': "Parameter 'time' is required"}, 400
 
+        fen = data.get('fen')
+        if not isinstance(fen, str):
+            # chess.Board(None) is a valid empty board, so a missing FEN would be analysed as one.
+            return {'error': "Parameter 'fen' must be a FEN string"}, 400
+
         time_ms = data.get('time')
         if isinstance(time_ms, bool) or not isinstance(time_ms, (int, float)) or not math.isfinite(time_ms) or time_ms < 0:
             return {'error': "Parameter 'time' must be a non-negative number of milliseconds"}, 400
@@ -148,14 +160,14 @@ def analyse():
         try:
             variant = engine_options.get('UCI_Variant')
             if variant is None:
-                board = chess.Board(data.get('fen'))
+                board = chess.Board(fen)
             elif variant == 'fischerandom':
-                board = chess.Board(data.get('fen'), chess960=True)
+                board = chess.Board(fen, chess960=True)
             else:
                 VariantBoard = chess.variant.find_variant(variant)
                 if VariantBoard is None:
                     return {'error': f"Unknown UCI_Variant '{variant}'"}, 400
-                board = VariantBoard(data.get('fen'))
+                board = VariantBoard(fen)
 
             if data.get('moves'):
                 for move in data.get('moves').split():
@@ -166,11 +178,17 @@ def analyse():
         multipv = engine_options.get('MultiPV') if 'MultiPV' in engine_options else 1
 
         with engine.analysis(board, time_limit, multipv=multipv) as analysis:
-            if request_counter == request_id: #
+            if request_counter == request_id: # not superseded while waiting for the engine
                 for _ in analysis:
                     if request_counter != request_id:
                         break # request was cancelled
-        return format_lines(analysis.multipv)
+        lines = analysis.multipv
+        if not usable_lines(lines) and request_counter != request_id:
+            # Superseded before the engine reported a line. An empty result would be handed back as
+            # a terminal position (bestmove "(none)"), which the panel shows as a draw - and puzzle
+            # mode would click through to the next puzzle while the game is still running.
+            return {'bestmove': None, 'threat': None, 'lines': []}
+        return format_lines(lines)
 
 
 @app.route('/configure', methods=['POST'])
@@ -180,9 +198,14 @@ def configure():
         if not isinstance(data, dict):
             return {'error': 'A JSON object body is required'}, 400
         for (key, value) in data.items():
-            engine_options[key] = value
             if not key.lower() in MANAGED_OPTIONS:
-                engine.configure({key: value})
+                try:
+                    engine.configure({key: value})
+                except (ValueError, TypeError, chess.engine.EngineError) as e:
+                    # A rejected option must not be remembered: every later analysis would inherit
+                    # it, and the panel would keep asking for an option this engine does not take.
+                    return {'error': f"Invalid engine option {key}: {e}"}, 400
+            engine_options[key] = value
         return config()
 
 

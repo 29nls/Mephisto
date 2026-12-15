@@ -16,6 +16,10 @@ export class SettingsPage {
     }
 
     onInit() {
+        // Page modules are cached and this instance is reused on every visit, while init() builds
+        // fresh FormElements for the newly injected DOM: drop the previous visit's (now detached)
+        // elements instead of registering another set on top of them each time.
+        this.formElements = [];
         this.resetButton = document.getElementById('reset_btn');
         this.resetButton.addEventListener('click', () => this.onResetConfigValues());
 

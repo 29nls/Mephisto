@@ -4,6 +4,8 @@ import {ENGINE_OPTIONS_CACHE_KEY, SLIDER_RANGES, discoverRemoteEngineOptions, en
 import {clearUsage, loadUsage, scoreUsage} from "../../../../util/usage-gate.js";
 
 class GeneralSettings extends SettingsPage {
+    storageListener;
+
     init() {
         M.FormSelect.init(document.querySelectorAll('select'), {});
         M.Range.init(document.querySelectorAll('input[type=range]'), {});
@@ -155,10 +157,15 @@ class GeneralSettings extends SettingsPage {
             refresh_remote_options();
         });
         // The popup caches a local engine's announced options when it boots one, so an open
-        // settings page follows a re-vendored engine without needing a reload.
-        window.addEventListener('storage', (event) => {
+        // settings page follows a re-vendored engine without needing a reload. init() runs again
+        // on every visit and the window outlives the injected page, so the previous visit's
+        // listener is removed first: leaving it would keep that whole detached page alive and
+        // run apply_options() against its controls on every engine change.
+        if (this.storageListener) window.removeEventListener('storage', this.storageListener);
+        this.storageListener = (event) => {
             if (event.key === ENGINE_OPTIONS_CACHE_KEY) apply_options();
-        });
+        };
+        window.addEventListener('storage', this.storageListener);
         engine_select.registerChangeListener(() => {
             let section = variant_select.elem;
             while (!section.classList.contains('section')) {

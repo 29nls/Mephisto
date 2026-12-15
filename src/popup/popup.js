@@ -156,7 +156,9 @@ document.addEventListener('DOMContentLoaded', async function () {
                 render_next_puzzle_diagnosis(response.nextPuzzleDiagnosis);
             } else if (response.click) {
                 console.log(response);
-                dispatch_click_event(response.x, response.y);
+                // dispatch_click_event is async: a dead autoplay backend would otherwise surface
+                // as an unhandled rejection instead of the logged failure the relay path gets.
+                dispatch_click_event(response.x, response.y).catch((error) => console.error('Click failed:', error));
             }
         } catch (error) {
             console.error('Failed to handle message:', error);
@@ -275,9 +277,15 @@ async function initialize_engine() {
         document.body.appendChild(lc0Frame);
         engine = lc0Frame.contentWindow;
 
+        // lc0.html says nothing on its own: the only thing it posts is the engine's output, and
+        // that only happens once the engine is asked. Waiting for a message nothing provokes
+        // never ends, and everything after this boot (the message listener, FEN polling, the
+        // buttons) would never register. Ask for the handshake repeatedly instead, which also
+        // covers a wasm runtime that is still starting when the first commands arrive.
         let poll_startup = true
         window.onmessage = () => poll_startup = false;
-        while (poll_startup) {
+        for (let attempt = 0; poll_startup && attempt < 100; attempt++) {
+            engine.postMessage('uci', '*');
             await promise_timeout(100);
         }
 
@@ -716,8 +724,11 @@ function request_fen() {
 }
 
 function request_automove(move) {
+    // The remote backend lists its PV moves as an array, local engines as one space-joined
+    // string; the content-script walks the array either way.
+    const pv = last_eval.lines[0]?.pv;
     const message = (config.puzzle_mode)
-        ? {automove: true, pv: last_eval.lines[0]?.pv?.split(' ') || [move]}
+        ? {automove: true, pv: (Array.isArray(pv) ? pv : pv?.split(' ')) || [move]}
         : {automove: true, move: move};
     send_to_content(message);
     record_usage('action');

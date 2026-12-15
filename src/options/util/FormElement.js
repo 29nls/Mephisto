@@ -43,10 +43,15 @@ export class FormElement {
             this.elem.checked = val;
             this.elem.dispatchEvent(new Event('change'));
         } else if (this.type === 'select') {
-            this.elem.value = val;
-            // A stored value that is no longer among the options (renamed engine, pieces
-            // set, ...) must not crash the settings page over the label lookup.
-            const option = [...this.elem.options].find(candidate => candidate.value === String(val));
+            // A stored value that is no longer among the options (renamed engine, removed pieces
+            // set, ...) would leave the select blank, and every control that reads its value would
+            // then see '' instead of a real choice. Fall back to this setting's default.
+            const options = [...this.elem.options];
+            const chosen = options.some(candidate => candidate.value === String(val))
+                ? String(val)
+                : String(this.default);
+            this.elem.value = chosen;
+            const option = options.find(candidate => candidate.value === chosen);
             const labelInput = this.elem.parentElement?.querySelector('input');
             if (option && labelInput) {
                 labelInput.value = option.innerText;

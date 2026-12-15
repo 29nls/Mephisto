@@ -89,5 +89,9 @@ document.addEventListener('DOMContentLoaded', function () {
         elem.addEventListener('click', e => onClick(e));
     });
 
-    injectPage(location.hash.substring(1) || 'settings/general');
+    // A reload can keep a section anchor that the page's own table of contents set (#engine,
+    // #autoplay, ...); those name no nav entry, so inject the default page instead of leaving
+    // the content pane empty.
+    const initialPage = location.hash.substring(1);
+    injectPage(document.getElementById(initialPage) ? initialPage : 'settings/general');
 });
