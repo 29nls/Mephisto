@@ -22,17 +22,26 @@ async function dispatch_debugger_click({tabId, x, y}, sendResponse) {
     try {
         await debugger_call('attach', debugee, '1.3');
     } catch (e) {
+        // A failed attach means this session (if any) belongs to DevTools: detaching here
+        // closed it, and showed the "Mephisto started debugging" bar with no panel behind it.
         sendResponse({ok: false, error: e.message});
         return;
     }
     try {
         await debugger_call('sendCommand', debugee, 'Input.dispatchMouseEvent', {type: 'mousePressed', button: 'left', clickCount: 1, x, y});
-        await debugger_call('sendCommand', debugee, 'Input.dispatchMouseEvent', {type: 'mouseReleased', button: 'left', clickCount: 1, x, y});
+        try {
+            await debugger_call('sendCommand', debugee, 'Input.dispatchMouseEvent', {type: 'mouseReleased', button: 'left', clickCount: 1, x, y});
+        } catch (e) {
+            // A page that navigates between the two halves leaves the button held down: drop
+            // the press too, or every later click arrives with a button that never went up.
+            await debugger_call('sendCommand', debugee, 'Input.dispatchMouseEvent', {type: 'mouseReleased', button: 'left', clickCount: 1, x, y}).catch(() => {});
+            throw e;
+        }
         sendResponse({ok: true});
     } catch (e) {
         sendResponse({ok: false, error: e.message});
     } finally {
-        // ponytail: only detach we attached; DevTools' own session must survive.
+        // ponytail: only detach what we attached; DevTools' own session must survive.
         await debugger_call('detach', debugee).catch(() => {});
     }
 }

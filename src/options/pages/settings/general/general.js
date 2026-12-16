@@ -220,10 +220,13 @@ class GeneralSettings extends SettingsPage {
     exportUsage() {
         const blob = new Blob([JSON.stringify(loadUsage(), null, 2)], {type: 'application/json'});
         const link = document.createElement('a');
-        link.href = URL.createObjectURL(blob);
+        // Kept aside: link.href reads back as the resolved URL, which is not the object URL that was
+        // registered, so revoking it would leak the blob for the lifetime of the options tab.
+        const url = URL.createObjectURL(blob);
+        link.href = url;
         link.download = 'mephisto-usage.json';
         link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 }
 

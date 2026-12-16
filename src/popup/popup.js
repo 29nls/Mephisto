@@ -27,6 +27,10 @@ let tracked_tab_id = null; // tab the panel talks to; updated on activation and 
 let tracked_window_id = null;
 let usage = null; // local-only usage gate (see util/usage-gate.js)
 let guess_pending = false; // analysis hidden until the move is guessed (see start_guess)
+// Bumped for every position the engine is asked about. Engine replies do not say which
+// position they answer, so a reply that arrives after the position changed must be dropped.
+let position_epoch = 0;
+const known_answers = new Map(); // engine's complete answers (move -> epoch), for a mate with no bestmove
 let guess_from = null; // first square of a guess in progress
 
 document.addEventListener('DOMContentLoaded', async function () {
@@ -99,27 +103,39 @@ document.addEventListener('DOMContentLoaded', async function () {
     chrome.tabs.onActivated.addListener(({tabId, windowId}) => {
         // tracked_window_id is still null until getCurrent answers; adopt that first window
         // instead of dropping every activation that beats it.
-        if (tracked_window_id == null || windowId === tracked_window_id) { tracked_tab_id = tabId; request_fen(); }
+        if (tracked_window_id == null || windowId === tracked_window_id) {
+            if (tabId !== tracked_tab_id) reset_board_state(); // another game: its engine answer means nothing here
+            tracked_tab_id = tabId;
+            request_fen();
+        }
     });
-    chrome.tabs.onRemoved.addListener(tabId => { if (tabId === tracked_tab_id) tracked_tab_id = null; });
+    chrome.tabs.onRemoved.addListener(tabId => {
+        if (tabId !== tracked_tab_id) return;
+        tracked_tab_id = null;
+        reset_board_state();
+    });
+    // Settings are written to localStorage by the options page, never messaged here, so without
+    // this an app-wide change (guess mode, pieces, arrows, variant) only took effect on restart.
+    window.addEventListener('storage', (event) => {
+        if (event.key == null) apply_stored_config(); // a storage clear drops every key at once
+        else if (event.key in config) apply_stored_config();
+    });
     push_config();
 
     // init chess board
-    document.getElementById('board').classList.add(config.board);
-    const [pieceSet, ext] = config.pieces.split('.');
-    board = ChessBoard('board', {
-        position: 'start',
-        pieceTheme: `/res/chesspieces/${pieceSet}/{piece}.${ext}`,
-        appearSpeed: 'fast',
-        moveSpeed: 'fast',
-        showNotation: config.coordinates,
-        draggable: false
-    });
+    board = build_board(ref_board_width());
 
     let last_board_width = 0;
     new ResizeObserver(() => {
         const width = document.getElementById('board-wrap').clientWidth;
-        if (width && width !== last_board_width) { last_board_width = width; board.resize(); }
+        // chessboard.js sizes squares once, at build time: a resized board keeps the old square
+        // size (and leaves the rest of the wrap empty) unless it is rebuilt with the new width.
+        if (width && width !== last_board_width) {
+            last_board_width = width;
+            board = build_board(width);
+            // A rebuild loses the position on screen; the next poll would wait for a change.
+            if (last_eval.fen) board.position(last_eval.fen);
+        }
         sync_overlay_size();
     }).observe(document.getElementById('board-wrap'));
 
@@ -144,8 +160,12 @@ document.addEventListener('DOMContentLoaded', async function () {
             if (!response || typeof response !== 'object') return;
             if (sender?.tab?.id != null && sender.tab.active) tracked_tab_id = sender.tab.id;
             if (response.fenresponse && response.dom !== 'no') {
-                if (board.orientation() !== response.orient) {
+                // A flip mid-search leaves arrows drawn for the previous view, and a stale
+                // last_eval.fen would make on_new_pos treat the first position on another
+                // tab as already analysed. GUI orientation is what the board is, so trust it.
+                if (response.orient && board.orientation() !== response.orient) {
                     board.orientation(response.orient);
+                    reset_board_state();
                 }
                 sync_overlay_size();
                 const {fen, startFen, moves} = parse_position_from_response(response.dom);
@@ -201,14 +221,46 @@ document.addEventListener('DOMContentLoaded', async function () {
         alert_dismissed = true;
         document.getElementById('engine-alert').classList.add('hidden');
     });
-    document.getElementById('board').addEventListener('click', on_board_click);
+    // Capture phase: a guess click must reach the board even when something on the page
+    // (an adapter's own overlay) would otherwise stop it from bubbling up to #board.
+    document.getElementById('board').addEventListener('click', on_board_click, true);
     document.getElementById('guess-reveal').addEventListener('click', () => {
-        reveal_guess(last_eval.bestmove ? 'Answer shown.' : 'Engine is still calculating.');
+        // The answer is the current PV; last_eval.bestmove is the previous position's by now.
+        const best = last_eval.lines[0]?.move;
+        reveal_guess(best ? 'Answer shown.' : 'Engine is still calculating.');
     });
 
     // initialize materialize
     M.Tooltip.init(document.querySelectorAll('.tooltipped'), {});
 });
+
+function ref_board_width() {
+    // clientWidth is 0 while the side panel is still laid out: chessboard.js rejects a width
+    // of 0, so fall back to the wrap's CSS square (aspect-ratio 1 / 1).
+    return document.getElementById('board-wrap').clientWidth || document.getElementById('board-wrap').getBoundingClientRect().width || 300;
+}
+
+function build_board(width) {
+    document.getElementById('board').classList.add(config.board);
+    const [pieceSet, ext] = config.pieces.split('.');
+    return ChessBoard('board', {
+        position: 'start',
+        pieceTheme: `/res/chesspieces/${pieceSet}/{piece}.${ext}`,
+        appearSpeed: 'fast',
+        moveSpeed: 'fast',
+        width,
+        showNotation: config.coordinates,
+        draggable: false
+    });
+}
+
+// Drop everything derived from the position on screen. The engine may still be answering it:
+// begin_position makes that answer irrelevant instead of showing it for the next position.
+function reset_board_state() {
+    last_eval = {fen: '', activeLines: 0, lines: new Array(config.multiple_lines)};
+    clear_annotations();
+    hide_guess();
+}
 
 async function initialize_engine() {
     const engineMap = {
@@ -335,7 +387,8 @@ function send_engine_uci(message) {
     }
 }
 
-function on_engine_best_move(best, threat, isTerminal=false) {
+function on_engine_best_move(best, threat, isTerminal=false, epoch = position_epoch) {
+    if (epoch !== position_epoch) return; // an answer for a position no longer on the board
     if (config.engine === 'remote') {
         last_eval.activeLines = last_eval.lines.length;
     }
@@ -412,6 +465,8 @@ function on_engine_best_move(best, threat, isTerminal=false) {
                 draw_threat();
             }
         }
+        // Only a real bestmove ends a search: an intermediate depth's PV must not be played
+        // for the user while the search is still running and the choice can still change.
         if (config.autoplay && isTerminal && best !== '(none)') {
             request_automove(best); // (none) means the game is over: nothing to click
         }
@@ -466,6 +521,13 @@ function on_engine_response(message) {
         const arr = message.split(' ');
         const best = arr[1];
         const threat = arr[3];
+        if (best === '(none)') {
+            on_engine_best_move(best, threat, true); // mate/stalemate: never a board position
+            return;
+        }
+        // The search has ended: answers for the position the engine was last asked about
+        // (and not one the panel has moved past since) may now be drawn and known.
+        known_answers.set(best, position_epoch);
         on_engine_best_move(best, threat, true);
     } else if (message.startsWith('info depth')) {
         const lineInfo = {};
@@ -527,6 +589,7 @@ function on_new_pos(fen, startFen, moves) {
     console.log("on_new_pos", fen, startFen, moves);
     record_usage('analysis');
     toggle_calculating(true);
+    begin_position(fen);
     if (config.engine === 'remote') {
         const analysis = (moves)
             ? request_remote_analysis(startFen, config.compute_time, moves)
@@ -551,16 +614,11 @@ function on_new_pos(fen, startFen, moves) {
             request_console_log('Best Move: ' + last_eval.bestmove);
         }
     }
-    if (config.guess_mode) {
-        if ((turn === 'w' ? 'white' : 'black') === board.orientation()) {
-            start_guess();
-        } else {
-            hide_guess();
-        }
+    if (config.guess_mode && (turn === 'w' ? 'white' : 'black') === board.orientation()) {
+        start_guess();
     } else {
         hide_guess();
     }
-    last_eval = {fen, activeLines: 0, lines: new Array(config.multiple_lines)}; // new evaluation
 }
 
 function parse_position_from_response(txt) {
@@ -590,7 +648,11 @@ function parse_position_from_response(txt) {
             const chess = new Chess(config.variant, indirectHit.fen);
             let moveReceipt;
             try {
-                moveReceipt = chess.move(cleanSan(txt.match(lastMoveRegex)[0].split('*****')[0]));
+                // append the move(s) onto what is cached: the tail match above can hold
+                // several tokens, and chess.js throws (not returns null) on an unparsable one.
+                for (const san of (txt.match(lastMoveRegex)[0].split('*****')[0]).split('*****')) {
+                    moveReceipt = chess.move(cleanSan(san));
+                }
             } catch (error) {
                 // An unparseable token must not abort the whole poll: keep the last good position.
                 console.error('Ignoring unparseable move:', error.message);
@@ -719,8 +781,10 @@ function record_usage(event) {
     saveUsage(usage);
 }
 
-function request_fen() {
-    send_to_content({queryfen: true});
+function begin_position(fen) {
+    position_epoch++;
+    last_eval = {fen: fen, activeLines: 0, lines: new Array(config.multiple_lines)};
+    clear_annotations();
 }
 
 function request_automove(move) {
@@ -842,6 +906,44 @@ function request_forget_selector(selector, button) {
         });
 }
 
+// A settings change can land while a guess is on screen (guess mode off, or a new piece set),
+// so the panel follows the stored values instead of keeping the ones it booted with.
+function apply_stored_config() {
+    const previous = config;
+    config = {
+        ...config,
+        variant: storedConfig('variant') || config.variant,
+        coordinates: storedConfig('coordinates') || false,
+        computer_evaluation: storedConfig('computer_evaluation') ?? config.computer_evaluation,
+        threat_analysis: storedConfig('threat_analysis') ?? config.threat_analysis,
+        simon_says_mode: storedConfig('simon_says_mode') || false,
+        autoplay: storedConfig('autoplay') || false,
+        puzzle_mode: storedConfig('puzzle_mode') || false,
+        guess_mode: storedConfig('guess_mode') || false,
+        pieces: storedConfig('pieces') || config.pieces,
+        board: storedConfig('board') || config.board,
+    };
+    // A different variant is a different game: the cached positions and the answer on screen
+    // describe the old rules, and parse_position_from_response would replay them under the new.
+    if (config.variant !== previous.variant) {
+        fen_cache = new LRU(100);
+        reset_board_state();
+    }
+    if (config.board !== previous.board) {
+        document.getElementById('board').classList.remove(previous.board);
+        document.getElementById('board').classList.add(config.board);
+    }
+    // Board appearance is read when chessboard.js builds the board, so it is rebuilt when either
+    // appearance setting changed (the same path a resize takes).
+    if (config.pieces !== previous.pieces || config.coordinates !== previous.coordinates) {
+        board = build_board(ref_board_width());
+        if (last_eval.fen) board.position(last_eval.fen);
+        sync_overlay_size();
+    }
+    if (!config.guess_mode) hide_guess();
+    push_config();
+}
+
 // Asks the content-script to list every control on the page that could be the site's
 // "next puzzle"/"continue" control, so the selector table can be corrected from evidence.
 function request_next_puzzle_diagnosis() {
@@ -911,13 +1013,18 @@ function draw_moves() {
     }
 
     clear_annotations();
+    const piecePath = piece_theme();
     for (let i = 0; i < last_eval.activeLines; i++) {
         if (!last_eval.lines[i]) continue;
 
         const arrow_color = (i === 0) ? '#004db8' : '#4a4a4a';
         const stroke_width = strokeFunc(last_eval.lines[i]);
-        draw_move(last_eval.lines[i].move, arrow_color, document.getElementById('move-annotations'), stroke_width);
+        draw_move(last_eval.lines[i].move, arrow_color, document.getElementById('move-annotations'), stroke_width, turn, piecePath);
     }
+}
+
+function last_known_answer() {
+    return known_answers.size ? [...known_answers.keys()][known_answers.size - 1] : null;
 }
 
 function draw_threat() {
@@ -928,10 +1035,15 @@ function draw_threat() {
     }
 }
 
-function draw_move(move, color, overlay, stroke_width = 0.225, mover = turn) {
+function piece_theme() {
+    const [pieceSet, ext] = config.pieces.split('.');
+    return piece => `/res/chesspieces/${pieceSet}/${piece}.${ext}`;
+}
+
+function draw_move(move, color, overlay, stroke_width = 0.225, mover = turn, pieceSrc = piece_theme()) {
     if (!move || move === '(none)') {
-        overlay.lastElementChild?.remove();
-        return; // hide overlay on win/loss
+        overlay.replaceChildren(); // hide the whole overlay on win/loss, not just its last arrow
+        return;
     } else if (stroke_width === 0) {
         return; // hide losing moves
     }
@@ -959,8 +1071,7 @@ function draw_move(move, color, overlay, stroke_width = 0.225, mover = turn) {
         console.log("STROKE_DIFF:", MAX_STROKE, "-", stroke_width, "=", stroke_diff);
 
         const pieceIdentifier = mover + move[0].toUpperCase();
-        const [pieceSet, ext] = config.pieces.split('.');
-        const piecePath = `/res/chesspieces/${pieceSet}/${pieceIdentifier}.${ext}`
+        const piecePath = pieceSrc(pieceIdentifier);
         overlay.innerHTML += `
             <img style='position: absolute; z-index: -1; left: ${(coord.x - 1) * 12.5}%; top: ${(8 - coord.y) * 12.5}%; width: 12.5%; height: 12.5%; opacity: 0.4;' src='${piecePath}' alt='${pieceIdentifier}'>
             <svg style='position: absolute; z-index: -1; left: 0; top: 0;' width='100%' height='100%' viewBox='0, 0, 8, 8'>
@@ -1000,8 +1111,7 @@ function draw_move(move, color, overlay, stroke_width = 0.225, mover = turn) {
             // Piece files are named with an uppercase letter (wQ.svg); UCI writes the
             // promotion piece lowercase (e7e8q), which would 404 as wq.svg.
             const pieceIdentifier = mover + move[4].toUpperCase();
-            const [pieceSet, ext] = config.pieces.split('.');
-            const piecePath = `/res/chesspieces/${pieceSet}/${pieceIdentifier}.${ext}`;
+            const piecePath = pieceSrc(pieceIdentifier);
             overlay.innerHTML += `
                 <img style='position: absolute; z-index: -1; left: ${(coords.x1 - 1) * 12.5}%; top: ${(8 - coords.y1) * 12.5}%; width: 12.5%; height: 12.5%; opacity: 0.4;' src='${piecePath}' alt='${pieceIdentifier}'>
             `;
@@ -1024,15 +1134,12 @@ function sync_overlay_size() {
     }
 }
 
+// The overlays are filled through innerHTML, never appended to with DOM nodes: childElementCount
+// and lastElementChild stay 0 however many arrows are on screen, so the old loop removed nothing
+// and every draw piled another set of arrows on top of the last.
 function clear_annotations() {
-    let move_annotation = document.getElementById('move-annotations');
-    while (move_annotation.childElementCount) {
-        move_annotation.lastElementChild.remove();
-    }
-    let response_annotation = document.getElementById('response-annotations');
-    while (response_annotation.childElementCount) {
-        response_annotation.lastElementChild.remove();
-    }
+    document.getElementById('move-annotations').innerHTML = '';
+    document.getElementById('response-annotations').innerHTML = '';
 }
 
 // Guess mode (#6): the engine's answer stays hidden until the move is guessed, so reading the
@@ -1045,6 +1152,7 @@ function set_guess_status(text) {
 
 function start_guess() {
     guess_pending = true;
+    known_answers.clear(); // answers of the previous position say nothing about this one
     guess_from = null;
     document.getElementById('guess').classList.remove('hidden');
     document.getElementById('guess-reveal').hidden = false;
@@ -1054,6 +1162,7 @@ function start_guess() {
     document.getElementById('evaluation').textContent = '';
     document.getElementById('chess_line_1').textContent = '';
     document.getElementById('chess_line_2').textContent = '';
+    document.getElementById('guess-reveal').hidden = false;
     document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
 }
 
@@ -1061,6 +1170,7 @@ function hide_guess() {
     guess_pending = false;
     guess_from = null;
     document.getElementById('guess').classList.add('hidden');
+    document.getElementById('guess-reveal').hidden = true;
     document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
 }
 
@@ -1068,7 +1178,10 @@ function on_board_click(event) {
     if (!config.guess_mode || !guess_pending) return;
     const square_element = event.target.closest('[data-square]');
     const square = square_element?.dataset.square;
-    if (!square) return;
+    guess_square(square, square_element);
+}
+
+function guess_square(square, square_element) {
     const side = (turn === 'w') ? 'w' : 'b';
     if (guess_from == null) {
         const piece = board.position()[square];
@@ -1090,7 +1203,7 @@ function on_board_click(event) {
         set_guess_status(`${from}${square} is not legal here. Click a piece, then its target.`);
         return;
     }
-    const best = last_eval.lines[0]?.move || last_eval.bestmove;
+    const best = last_eval.lines[0]?.move;
     reveal_guess(!best ? `${guess} guessed - the engine is still calculating.`
         : (guess === best ? `Correct: ${guess} is the engine's move.`
             : `${guess} is not the engine's move.`));
@@ -1099,7 +1212,15 @@ function on_board_click(event) {
 // The engine's own PV is the reference: a legal guess that matches it counts as correct.
 function legal_guess(from, to) {
     if (!last_eval.fen) return null;
-    const moves = new Chess(config.variant, last_eval.fen).moves({verbose: true});
+    // chess.js throws (it does not return null) on an unparsable FEN; a click must never escape
+    // as an exception, which would leave the panel waiting for a guess that can never land.
+    let moves;
+    try {
+        moves = new Chess(config.variant, last_eval.fen).moves({verbose: true});
+    } catch (error) {
+        console.error('legal_guess failed:', error.message);
+        return null;
+    }
     const matches = moves.filter(move => move.from === from && move.to === to);
     // ponytail: a promotion always counts as queen; asking which piece would complicate the click flow.
     const match = matches.find(move => move.promotion === 'q') || matches[0];
@@ -1112,14 +1233,21 @@ function reveal_guess(message) {
     document.getElementById('guess-reveal').hidden = true;
     document.querySelectorAll('#board .guess-selected').forEach(el => el.classList.remove('guess-selected'));
     set_guess_status(message);
-    // Replay the evaluation that was suppressed while the analysis was hidden.
-    const best = last_eval.lines[0]?.move || last_eval.bestmove;
+    // Replay the evaluation that was suppressed while the analysis was hidden. The known
+    // answer is drawn without being presented as the answer for this position (the engine
+    // is still calculating), and a known answer is not played for the user either.
+    const best = last_eval.lines[0]?.move || last_eval.bestmove || null;
     if (best) {
-        on_engine_best_move(best, last_eval.threat);
+        if (last_eval.lines[0]?.move) on_engine_best_move(best, last_eval.threat);
+        // A known answer is drawn but not presented as this position's answer, and not played.
+        else draw_move(best, '#004db8', document.getElementById('move-annotations'));
     } else if (last_eval.lines[0]) {
         on_engine_evaluation(last_eval);
     }
     if (last_eval.lines[0]) draw_moves();
+    // A mate score arrives as an `info` line, so a mated position may never get a complete
+    // answer of its own; the last answer the engine did give is shown instead of nothing.
+    if (!best && !last_eval.lines[0]) draw_move(last_known_answer(), '#004db8', document.getElementById('move-annotations'));
     if (config.threat_analysis) draw_threat();
 }
 

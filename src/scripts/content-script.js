@@ -479,6 +479,26 @@ function onPositionLoad() {
                 timestamp: Date.now()
             })
         }
+    } else if (site === 'chesscom' && config.variant === 'fischerandom') {
+        // A board with a move list emits the 'fen***' prefix, and that branch reads this position
+        // from the cache. A puzzle rush hands the next puzzle to this very script with a new
+        // location.href and a move list already in place, so this is the only chance to read it:
+        // without it the branch falls back to the standard start position and the panel is given
+        // a FEN for a different game.
+        const cached = readStartPos(location.href);
+        if (!cached?.position) {
+            try {
+                const position = scrapePositionPuz();
+                if (position && position !== DEFAULT_POSITION) {
+                    writeStartPos(location.href, {
+                        position: position,
+                        timestamp: Date.now()
+                    })
+                }
+            } catch (e) {
+                return false; // board still animating etc.: let the caller retry
+            }
+        }
     }
     return true;
 }

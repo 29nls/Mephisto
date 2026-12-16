@@ -12,8 +12,14 @@ export function emptyUsage() {
     return {days: {}};
 }
 
+// Buckets are local days, not UTC ones: the gate asks about habits ("came back on another
+// day"), and a UTC key merges an evening session with the next morning one, or splits a
+// single evening in two, for every user outside UTC.
 function dayKey(now) {
-    return new Date(now).toISOString().slice(0, 10);
+    const date = new Date(now);
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${date.getFullYear()}-${month}-${day}`;
 }
 
 function dayOf(usage, now) {
@@ -31,14 +37,18 @@ export function recordEvent(usage, event, now = Date.now()) {
 }
 
 export function addVisibleMs(usage, ms, now = Date.now()) {
+    // A clock that jumped backwards mid-timer (or a tab restored from bfcache) can hand over a
+    // negative delta; credits only ever add up, so it is dropped rather than subtracted.
     if (!(ms > 0)) return;
     dayOf(usage, now).ms += ms;
     prune(usage, now);
 }
 
 function prune(usage, now) {
-    // ISO dates sort lexicographically, so the oldest entries are the smallest keys.
-    const oldest = dayKey(now - MAX_DAYS * 86400000);
+    // ISO dates sort lexicographically, so the oldest entries are the smallest keys. A day
+    // exactly MAX_DAYS old is still inside the window: keeping MAX_DAYS days means dropping
+    // keys strictly older than the first one kept.
+    const oldest = dayKey(now - (MAX_DAYS - 1) * 86400000);
     for (const key of Object.keys(usage.days)) {
         if (key < oldest) delete usage.days[key];
     }
