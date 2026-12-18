@@ -50,12 +50,22 @@ chrome.runtime.onMessage.addListener(response => {
         const orient = getOrientation();
         chrome.runtime.sendMessage({ dom: res, orient: orient, fenresponse: true })?.catch?.(() => {});
     } else if (response.automove) {
-        toggleMoving();
         if (config.puzzle_mode) {
+            if (!Array.isArray(response.pv) || response.pv.length === 0 ||
+                !response.pv.every(move => typeof move === 'string' && move.length >= 4)) {
+                console.error('Puzzle autoplay failed: invalid pv', response.pv);
+                return;
+            }
+            toggleMoving();
             console.log(response.pv);
             simulatePvMoves(response.pv).finally(toggleMoving).then(advanceToNextPuzzle)
                 .catch(error => console.error('Puzzle autoplay failed:', error));
         } else {
+            if (typeof response.move !== 'string' || response.move.length < 4) {
+                console.error('Autoplay move failed: invalid move', response.move);
+                return;
+            }
+            toggleMoving();
             console.log(response.move);
             simulateMove(response.move).finally(toggleMoving)
                 .catch(error => console.error('Autoplay move failed:', error));
@@ -254,7 +264,11 @@ function getMoveRecords() {
 function getMoveContainer() {
     let moveContainer;
     if (site === 'chesscom') {
-        moveContainer = document.querySelector('wc-simple-move-list');
+        // Current chess.com packages expose both list elements (play-computer picks
+        // wc-move-list outside bot mode); missing the container drops to the piece scraper,
+        // which cannot tell where the selected ply is.
+        moveContainer = document.querySelector('wc-simple-move-list')
+            || document.querySelector('wc-move-list');
     } else if (site === 'lichess') {
         moveContainer = document.querySelector('l4x'); // vs player + computer
         if (!moveContainer) {
@@ -359,7 +373,9 @@ function getRanksFiles() {
 function getBoard() {
     let board;
     if (site === 'chesscom') {
-        board = document.querySelector('.board');
+        board = document.querySelector('.board')
+            || document.querySelector('wc-chess-board')
+            || document.querySelector('chess-board');
     } else if (site === 'lichess') {
         board = document.querySelector('.main-board');
     } else if (site === 'blitztactics') {
@@ -552,6 +568,9 @@ function simulateClickSquare(bounds, range = 0.8) {
 // async so a missing board (a page without one, or an SPA that is between games) rejects the
 // promise the callers attach toggleMoving() to, instead of throwing before they get one.
 async function simulateMove(move) {
+    if (typeof move !== 'string' || move.length < 4) {
+        throw new TypeError('simulateMove requires a move string of at least 4 characters');
+    }
     const boardBounds = getBoard().getBoundingClientRect();
     const orientation = getOrientation();
 

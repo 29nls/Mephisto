@@ -120,24 +120,40 @@ document.addEventListener('DOMContentLoaded', async function () {
         if (event.key == null) apply_stored_config(); // a storage clear drops every key at once
         else if (event.key in config) apply_stored_config();
     });
+    // A content-script that loads while the engine is still booting (the main listener below
+    // attaches only after initialize_engine resolves) asks for its config right away; answer
+    // that request now, or the script stays config-less and drops every queryfen poll forever.
+    chrome.runtime.onMessage.addListener((response) => {
+        if (response?.pullConfig) push_config();
+    });
     push_config();
 
     // init chess board
     board = build_board(ref_board_width());
 
-    let last_board_width = 0;
+    const board_wrap = document.getElementById('board-wrap');
+    let last_board_width = board_wrap.clientWidth;
+    let resize_frame = null;
     new ResizeObserver(() => {
-        const width = document.getElementById('board-wrap').clientWidth;
-        // chessboard.js sizes squares once, at build time: a resized board keeps the old square
-        // size (and leaves the rest of the wrap empty) unless it is rebuilt with the new width.
-        if (width && width !== last_board_width) {
+        // Resizing inside the observer notification writes layout in the same frame that
+        // triggered it (chessboard.js sets inline sizes and sync_overlay_size moves overlays),
+        // which Chrome reports as "ResizeObserver loop completed with undelivered
+        // notifications". Defer to the next frame and coalesce pending notifications.
+        if (resize_frame != null) return;
+        resize_frame = requestAnimationFrame(() => {
+            resize_frame = null;
+            const width = board_wrap.clientWidth;
+            // chessboard.js sizes squares once, at build time: a resized board keeps the old
+            // square size (and leaves the rest of the wrap empty) unless it is rebuilt with
+            // the new width. A width that did not change needs no DOM or overlay work.
+            if (!width || width === last_board_width) return;
             last_board_width = width;
             board = build_board(width);
             // A rebuild loses the position on screen; the next poll would wait for a change.
             if (last_eval.fen) board.position(last_eval.fen);
-        }
-        sync_overlay_size();
-    }).observe(document.getElementById('board-wrap'));
+            sync_overlay_size();
+        });
+    }).observe(board_wrap);
 
     // init fen LRU cache
     fen_cache = new LRU(100);
@@ -170,8 +186,6 @@ document.addEventListener('DOMContentLoaded', async function () {
                 sync_overlay_size();
                 const {fen, startFen, moves} = parse_position_from_response(response.dom);
                 on_new_pos(fen, startFen, moves);
-            } else if (response.pullConfig) {
-                push_config();
             } else if (response.nextPuzzleDiagnosis) {
                 render_next_puzzle_diagnosis(response.nextPuzzleDiagnosis);
             } else if (response.click) {
@@ -227,7 +241,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     document.getElementById('guess-reveal').addEventListener('click', () => {
         // The answer is the current PV; last_eval.bestmove is the previous position's by now.
         const best = last_eval.lines[0]?.move;
-        reveal_guess(best ? 'Answer shown.' : 'Engine is still calculating.');
+        reveal_guess(is_playable_move(best) ? 'Answer shown.' : 'Engine is still calculating.');
     });
 
     // initialize materialize
@@ -387,8 +401,20 @@ function send_engine_uci(message) {
     }
 }
 
+// A UCI move is a square pair like e2e4 (at least 4 characters); `(none)` and `0000` are
+// Stockfish's way of saying there is no move (mate/stalemate and the null move). Anything
+// else (missing token, empty string) is malformed and must never be drawn or played.
+function is_playable_move(move) {
+    return typeof move === 'string' && move.length >= 4 && move !== '(none)' && move !== '0000';
+}
+
 function on_engine_best_move(best, threat, isTerminal=false, epoch = position_epoch) {
     if (epoch !== position_epoch) return; // an answer for a position no longer on the board
+    if (best !== '(none)' && !is_playable_move(best)) {
+        console.warn('Ignoring invalid engine best move:', best);
+        toggle_calculating(false);
+        return;
+    }
     if (config.engine === 'remote') {
         last_eval.activeLines = last_eval.lines.length;
     }
@@ -467,7 +493,7 @@ function on_engine_best_move(best, threat, isTerminal=false, epoch = position_ep
         }
         // Only a real bestmove ends a search: an intermediate depth's PV must not be played
         // for the user while the search is still running and the choice can still change.
-        if (config.autoplay && isTerminal && best !== '(none)') {
+        if (config.autoplay && isTerminal && is_playable_move(best)) {
             request_automove(best); // (none) means the game is over: nothing to click
         }
     }
@@ -498,8 +524,9 @@ function on_engine_response(message) {
         if (!message || typeof message !== 'object') return;
         last_eval = Object.assign(last_eval, message);
         on_engine_evaluation(last_eval);
-        // A backend reply without a bestmove has nothing to play or draw.
-        if (last_eval.bestmove == null) return;
+        // A backend reply without a playable bestmove has nothing to play or draw; `(none)`
+        // still goes through so mate/stalemate is displayed.
+        if (!is_playable_move(last_eval.bestmove) && last_eval.bestmove !== '(none)') return;
         on_engine_best_move(last_eval.bestmove, last_eval.threat, true);
         return;
     }
@@ -523,6 +550,12 @@ function on_engine_response(message) {
         const threat = arr[3];
         if (best === '(none)') {
             on_engine_best_move(best, threat, true); // mate/stalemate: never a board position
+            return;
+        }
+        if (!is_playable_move(best)) {
+            // A bare `bestmove` or the `0000` null move is not a square pair: never record it
+            // as an answer; on_engine_best_move rejects it, draws nothing and stops calculating.
+            on_engine_best_move(best, threat, true);
             return;
         }
         // The search has ended: answers for the position the engine was last asked about
@@ -561,7 +594,7 @@ function on_engine_response(message) {
                 const arr = last_eval.lines[0].pv.split(' ');
                 const best = arr[0];
                 const threat = arr[1];
-                if (best) on_engine_best_move(best, threat);
+                if (is_playable_move(best)) on_engine_best_move(best, threat);
             }
             // reset lines
             last_eval.lines = new Array(config.multiple_lines);
@@ -781,6 +814,10 @@ function record_usage(event) {
     saveUsage(usage);
 }
 
+function request_fen() {
+    send_to_content({queryfen: true});
+}
+
 function begin_position(fen) {
     position_epoch++;
     last_eval = {fen: fen, activeLines: 0, lines: new Array(config.multiple_lines)};
@@ -788,13 +825,20 @@ function begin_position(fen) {
 }
 
 function request_automove(move) {
+    if (!is_playable_move(move)) {
+        console.warn('Skipping automove: no playable move', move);
+        return;
+    }
     // The remote backend lists its PV moves as an array, local engines as one space-joined
     // string; the content-script walks the array either way.
-    const pv = last_eval.lines[0]?.pv;
-    const message = (config.puzzle_mode)
-        ? {automove: true, pv: (Array.isArray(pv) ? pv : pv?.split(' ')) || [move]}
-        : {automove: true, move: move};
-    send_to_content(message);
+    if (config.puzzle_mode) {
+        const pv = last_eval.lines[0]?.pv;
+        const moves = (Array.isArray(pv) ? pv : (typeof pv === 'string' ? pv.split(' ') : []))
+            .filter(is_playable_move);
+        send_to_content({automove: true, pv: moves.length ? moves : [move]});
+    } else {
+        send_to_content({automove: true, move: move});
+    }
     record_usage('action');
 }
 
@@ -1236,9 +1280,9 @@ function reveal_guess(message) {
     // Replay the evaluation that was suppressed while the analysis was hidden. The known
     // answer is drawn without being presented as the answer for this position (the engine
     // is still calculating), and a known answer is not played for the user either.
-    const best = last_eval.lines[0]?.move || last_eval.bestmove || null;
+    const best = [last_eval.lines[0]?.move, last_eval.bestmove].find(is_playable_move) || null;
     if (best) {
-        if (last_eval.lines[0]?.move) on_engine_best_move(best, last_eval.threat);
+        if (is_playable_move(last_eval.lines[0]?.move)) on_engine_best_move(best, last_eval.threat);
         // A known answer is drawn but not presented as this position's answer, and not played.
         else draw_move(best, '#004db8', document.getElementById('move-annotations'));
     } else if (last_eval.lines[0]) {
